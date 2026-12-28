@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -10,14 +11,12 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 	"github.com/ti-mo/conntrack"
-	"github.com/ti-mo/netfilter"
 )
 
 var tcpStates = map[uint8]string{
@@ -26,16 +25,11 @@ var tcpStates = map[uint8]string{
 	8: "CLOSE", 9: "LISTEN",
 }
 
+const baseTitle = " Real-Time Network Conntrack Monitor (Sorted by TOTAL) "
+
 type TargetMatcher struct {
 	ips     []netip.Addr
 	subnets []netip.Prefix
-}
-
-var activeFlows sync.Map
-
-type TrackedConnection struct {
-	MatchedIPs []string
-	State      string
 }
 
 func main() {
@@ -51,33 +45,27 @@ func main() {
 		log.Fatalf("Failed to parse targets: %v", err)
 	}
 
-	c, err := conntrack.Dial(nil)
+	// Connect before the TUI takes over the terminal, so that startup errors
+	// (usually missing privileges) are printed normally.
+	mon := newMonitor(matcher)
+	sess, err := mon.connect()
 	if err != nil {
-		log.Fatalf("Failed to open Netlink conntrack socket: %v", err)
-	}
-	defer c.Close()
-
-	initialFlows, err := c.Dump(&conntrack.DumpOptions{})
-	if err != nil {
-		log.Fatalf("Failed to dump baseline: %v", err)
-	}
-	for _, flow := range initialFlows {
-		processFlowUpdate(flow, matcher, false)
+		log.Fatalf("Failed to start conntrack monitoring (root or CAP_NET_ADMIN is required): %v", err)
 	}
 
 	app := tview.NewApplication()
 	table := tview.NewTable().
 		SetBorders(true).
-		SetFixed(1, 0).             
-		SetSelectable(true, false). 
-		SetEvaluateAllRows(true)    
+		SetFixed(1, 0).
+		SetSelectable(true, false).
+		SetEvaluateAllRows(true)
 
 	// Low-contrast selection block prevents text elements from shifting to unreadable black counters
 	table.SetSelectedStyle(tcell.StyleDefault.
 		Background(tcell.ColorDarkSlateGray).
 		Foreground(tcell.ColorWhite))
 
-	table.SetTitle(" Real-Time Network Conntrack Monitor (Sorted by TOTAL) ").SetTitleAlign(tview.AlignLeft)
+	table.SetBorder(true).SetTitle(baseTitle).SetTitleAlign(tview.AlignLeft)
 
 	// Global shortcut handling to exit cleanly on 'q' or 'Q'
 	app.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
@@ -88,17 +76,11 @@ func main() {
 		return event
 	})
 
-	evCh := make(chan conntrack.Event, 8192)
-	errChan, err := c.Listen(evCh, 4, netfilter.GroupsCT)
-	if err != nil {
-		log.Fatalf("Failed to establish event listener: %v", err)
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	go runUIUpdater(ctx, app, table)
-	go consumeEvents(ctx, evCh, errChan, matcher)
+	go runUIUpdater(ctx, app, table, mon)
+	go mon.run(ctx, sess)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -113,55 +95,7 @@ func main() {
 	}
 }
 
-func consumeEvents(ctx context.Context, evCh chan conntrack.Event, errChan chan error, matcher TargetMatcher) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case event := <-evCh:
-			if event.Flow == nil {
-				continue
-			}
-			switch event.Type {
-			case conntrack.EventNew, conntrack.EventUpdate:
-				processFlowUpdate(*event.Flow, matcher, false)
-			case conntrack.EventDestroy:
-				processFlowUpdate(*event.Flow, matcher, true)
-			}
-		case err := <-errChan:
-			if err != nil {
-				log.Printf("Netlink Event Stream Error: %v", err)
-			}
-			return
-		}
-	}
-}
-
-func processFlowUpdate(flow conntrack.Flow, matcher TargetMatcher, isDestroy bool) {
-	if isDestroy {
-		activeFlows.Delete(flow.ID)
-		return
-	}
-
-	matchedIPs := matcher.getMatchedIPs(flow)
-	if len(matchedIPs) == 0 {
-		return
-	}
-
-	stateName := getFlowStateName(flow)
-	
-	var ips []string
-	for _, ipAddr := range matchedIPs {
-		ips = append(ips, ipAddr.String())
-	}
-
-	activeFlows.Store(flow.ID, &TrackedConnection{
-		MatchedIPs: ips,
-		State:      stateName,
-	})
-}
-
-func runUIUpdater(ctx context.Context, app *tview.Application, table *tview.Table) {
+func runUIUpdater(ctx context.Context, app *tview.Application, table *tview.Table, mon *monitor) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
@@ -170,53 +104,15 @@ func runUIUpdater(ctx context.Context, app *tview.Application, table *tview.Tabl
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			activeStatesSet := make(map[string]bool)
-			activeIPsSet := make(map[string]bool)
-
-			activeFlows.Range(func(key, val interface{}) bool {
-				conn := val.(*TrackedConnection)
-				if conn.State != "TOTAL" && conn.State != "" {
-					activeStatesSet[conn.State] = true
-				}
-				for _, ip := range conn.MatchedIPs {
-					activeIPsSet[ip] = true
-				}
-				return true
-			})
-
-			var activeStates []string
-			for state := range activeStatesSet {
-				activeStates = append(activeStates, state)
+			matrix, activeStates := mon.flows.counts()
+			title := baseTitle
+			if status := mon.status(); status != "" {
+				title += "- " + status + " "
 			}
-			sort.Strings(activeStates)
-
-			matrix := make(map[string]map[string]int)
-			for ip := range activeIPsSet {
-				matrix[ip] = make(map[string]int)
-				matrix[ip]["TOTAL"] = 0
-				for _, state := range activeStates {
-					matrix[ip][state] = 0
-				}
-			}
-
-			activeFlows.Range(func(key, val interface{}) bool {
-				conn := val.(*TrackedConnection)
-				for _, ip := range conn.MatchedIPs {
-					if row, ipExists := matrix[ip]; ipExists {
-						if _, stateExists := row[conn.State]; stateExists {
-							matrix[ip][conn.State]++
-						}
-						matrix[ip]["TOTAL"]++
-					}
-				}
-				return true
-			})
 
 			var sortedIPs []string
-			for ip, stats := range matrix {
-				if stats["TOTAL"] > 0 {
-					sortedIPs = append(sortedIPs, ip)
-				}
+			for ip := range matrix {
+				sortedIPs = append(sortedIPs, ip)
 			}
 
 			sort.Slice(sortedIPs, func(i, j int) bool {
@@ -231,6 +127,7 @@ func runUIUpdater(ctx context.Context, app *tview.Application, table *tview.Tabl
 			app.QueueUpdateDraw(func() {
 				selectedRow, selectedCol := table.GetSelection()
 				table.Clear()
+				table.SetTitle(title)
 
 				// Headers Row
 				table.SetCell(0, 0, tview.NewTableCell("Target IP").SetTextColor(tcell.ColorYellow).SetSelectable(false))
@@ -239,7 +136,7 @@ func runUIUpdater(ctx context.Context, app *tview.Application, table *tview.Tabl
 					table.SetCell(0, colIndex, tview.NewTableCell(state).SetTextColor(tcell.ColorYellow).SetSelectable(false))
 					colIndex++
 				}
-				table.SetCell(0, colIndex, tview.NewTableCell("TOTAL").SetTextColor(tcell.GetColor("cyan")).SetSelectable(false))
+				table.SetCell(0, colIndex, tview.NewTableCell("TOTAL").SetTextColor(tcell.ColorAqua).SetSelectable(false))
 
 				// Data Rows
 				for rowIndex, ip := range sortedIPs {
@@ -258,7 +155,7 @@ func runUIUpdater(ctx context.Context, app *tview.Application, table *tview.Tabl
 					}
 
 					// Total Column - High-readability Cyan Text
-					table.SetCell(displayRow, cIdx, tview.NewTableCell(fmt.Sprintf("%d", stats["TOTAL"])).SetTextColor(tcell.GetColor("cyan")))
+					table.SetCell(displayRow, cIdx, tview.NewTableCell(fmt.Sprintf("%d", stats["TOTAL"])).SetTextColor(tcell.ColorAqua))
 				}
 
 				if selectedRow >= table.GetRowCount() {
@@ -293,6 +190,9 @@ func parseTargets(input string) (TargetMatcher, error) {
 			}
 			matcher.ips = append(matcher.ips, addr)
 		}
+	}
+	if len(matcher.ips) == 0 && len(matcher.subnets) == 0 {
+		return matcher, errors.New("no IP address or subnet given")
 	}
 	return matcher, nil
 }

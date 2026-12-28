@@ -1,31 +1,72 @@
-# Real-time, event-driven connection visualizer for Linux  
-Uses netlink conntrack event streams and a double-buffered TUI to track high-volume traffic targets and sort them instantly by connection density.
+# go-conntrack-tui
 
+Real-time, event-driven connection monitor for Linux. It follows the kernel's
+conntrack events over netlink and shows, for each target IP, how many
+connections are in each state, sorted by the total.
 
-# Buil from source :
+![Connections per target IP and state](docs/screenshot.png)
+
+## Requirements
+
+- Linux with conntrack active. The kernel only tracks connections when
+  something needs it, such as a stateful firewall rule or NAT.
+- Root, or the `CAP_NET_ADMIN` capability.
+- Go 1.24 or later, to build.
+
+## Build from source
+
 ```bash
 git clone https://github.com/MortyTech/go-conntrack-tui.git
 cd go-conntrack-tui
-go mod init goconntrack
-go mod tidy
-go build -o goconntrack .
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o goconntrack .
 ```
-# How to use it :
-```bash
-./goconntrack --help
+
+The result is a single static binary that you can copy to other servers with
+the same CPU architecture. To build for ARM servers, add `GOARCH=arm64` before
+`go build`.
+
+## Usage
+
+```
 Usage of ./goconntrack:
   -targets string
     	Comma-separated target IPs or subnets
 ```
-### One Subnet
+
+One subnet:
+
 ```bash
-./goconntrack --targets 172.26.0.0/14
+sudo ./goconntrack --targets 172.26.0.0/14
 ```
-### One IP
+
+One IP:
+
 ```bash
-./goconntrack --targets 1.1.1.1
+sudo ./goconntrack --targets 1.1.1.1
 ```
-### subnet and IP mixed**
+
+Subnets and IPs mixed:
+
 ```bash
-./goconntrack --targets 9.9.9.9,1.1.1.1,172.16.0.0/16.10.0.0.0/8
+sudo ./goconntrack --targets 9.9.9.9,1.1.1.1,172.16.0.0/16,10.0.0.0/8
 ```
+
+To run it without root, grant the capability to the binary once:
+
+```bash
+sudo setcap cap_net_admin+ep ./goconntrack
+```
+
+| Key | Action |
+| --- | --- |
+| Arrow keys | Move through the list |
+| `q` or `Ctrl+C` | Quit |
+
+## Notes
+
+- A connection counts for every target IP it involves, so one between two
+  targets appears in both rows.
+- The full table is reloaded about every 10 seconds, because the kernel does
+  not send events for connections that were opened before the program started.
+- If the kernel drops events under very high load, the title shows
+  `reconnecting` and the counts are reloaded.
