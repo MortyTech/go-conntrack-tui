@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ti-mo/conntrack"
 )
@@ -44,7 +45,7 @@ func apply(m *monitor, event conntrack.Event) {
 
 // counts returns what the table shows: the columns, and the cells of each row.
 func counts(m *monitor) [][]string {
-	v := newTableView(m.flows.snapshot())
+	v := newConnectionView(m.flows.snapshot())
 	var out [][]string
 	for r := range v.GetRowCount() {
 		var row []string
@@ -146,5 +147,62 @@ func TestParseDump(t *testing.T) {
 	}
 	for n := range entry {
 		parseDump(entry[:n], collect) // must not panic
+	}
+}
+
+func TestFilterRows(t *testing.T) {
+	for filter, want := range map[string]string{
+		"172.16.":       "172.16.0.1 172.16.9.9",
+		"172.16.0.0/24": "172.16.0.1",
+		"172.16.0.0/":   "",
+		"172.16.0.1/":   "172.16.0.1",
+		"9.9":           "9.9.9.9 172.16.9.9",
+		"2001:DB8":      "2001:db8::1",
+		"2001:db8::/32": "2001:db8::1",
+		"nothing":       "",
+	} {
+		var rows []ipRow
+		for _, ip := range []string{"172.16.0.1", "9.9.9.9", "172.16.9.9", "2001:db8::1"} {
+			rows = append(rows, ipRow{ip: netip.MustParseAddr(ip)})
+		}
+		var got []string
+		for _, row := range filterRows(rows, filter) {
+			got = append(got, row.ip.String())
+		}
+		if s := strings.Join(got, " "); s != want {
+			t.Errorf("filter %q gave %q, want %q", filter, s, want)
+		}
+	}
+}
+
+func TestTrafficRates(t *testing.T) {
+	ip := netip.MustParseAddr("10.0.0.1").As16()
+	eth, bond := trafficKey{Interface: 1, IP: ip}, trafficKey{Interface: 2, IP: ip}
+	other := trafficKey{Interface: 1, IP: netip.MustParseAddr("10.0.0.2").As16()}
+	before := map[trafficKey]trafficCount{
+		eth:   {SentBytes: 1000, SentPackets: 10},
+		bond:  {SentBytes: 1000, SentPackets: 10},
+		other: {SentBytes: 500, SentPackets: 5},
+	}
+	after := map[trafficKey]trafficCount{
+		eth:   {SentBytes: 3000, SentPackets: 30, ReceivedBytes: 200, ReceivedPackets: 2},
+		bond:  {SentBytes: 3000, SentPackets: 30, ReceivedBytes: 200, ReceivedPackets: 2},
+		other: {SentBytes: 500, SentPackets: 5},
+	}
+	rows := trafficRates(before, after, 2*time.Second)
+	if len(rows) != 1 || rows[0].ip.String() != "10.0.0.1" || rows[0].total != 8800 ||
+		!slices.Equal(rows[0].counts, []int64{8000, 800, 10, 1}) {
+		t.Errorf("rows = %+v", rows)
+	}
+}
+
+func TestFormatBits(t *testing.T) {
+	for n, want := range map[int64]string{
+		0: "0 bps", 999: "999 bps", 1500: "1.5 Kbps", 999_999: "1.0 Mbps",
+		2_340_000_000: "2.3 Gbps", 1_200_000_000_000: "1.2 Tbps",
+	} {
+		if got := formatBits(n); got != want {
+			t.Errorf("formatBits(%d) = %q, want %q", n, got, want)
+		}
 	}
 }

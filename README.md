@@ -2,9 +2,12 @@
 
 Real-time, event-driven connection monitor for Linux. It follows the kernel's
 conntrack events over netlink and shows, for each target IP, how many
-connections are in each state, sorted by the total.
+connections are in each state, sorted by the total. Press `t` to see which IPs
+have the most traffic instead.
 
 ![Connections per target IP and state](docs/screenshot.png)
+
+![Traffic per target IP](docs/traffic.png)
 
 ## Requirements
 
@@ -28,7 +31,7 @@ chmod +x goconntrack
 
 ## Build from source
 
-Go 1.24 or later is required.
+Go 1.25 or later is required.
 
 ```bash
 git clone https://github.com/MortyTech/go-conntrack-tui.git
@@ -66,15 +69,20 @@ Subnets and IPs mixed:
 sudo ./goconntrack --targets 9.9.9.9,1.1.1.1,172.16.0.0/16,10.0.0.0/8
 ```
 
-To run it without root, grant the capability to the binary once:
+To run it without root, grant the capabilities to the binary once. The last two
+are only needed for the traffic view, and `cap_bpf` needs Linux 5.8 or later:
 
 ```bash
-sudo setcap cap_net_admin+ep ./goconntrack
+sudo setcap cap_net_admin,cap_net_raw,cap_bpf+ep ./goconntrack
 ```
 
 | Key | Action |
 | --- | --- |
 | Arrow keys | Move through the list |
+| `t` | Switch between connections and traffic |
+| `/` | Filter the list by part of an IP (`172.16.`) or a subnet (`172.16.0.0/16`) |
+| `Enter` | Close the filter line and keep the filter |
+| `Esc` | Remove the filter |
 | `q` or `Ctrl+C` | Quit |
 
 ## Notes
@@ -91,3 +99,11 @@ sudo setcap cap_net_admin+ep ./goconntrack
 - When connections change faster than the program can follow, such as during an
   attack, the title shows `table only` and the counts come from reading the
   table alone. Following live is tried again after 10 to 60 seconds.
+- Traffic is counted in the kernel by a small eBPF program, which is loaded only
+  while the traffic view is open. It works for all traffic that passes the
+  server, also without conntrack. It adds work for each packet, so under a flood
+  of small packets that already keeps the CPU busy, switch back to connections
+  when you have seen enough.
+- `SENT` and `RECEIVED` are from the point of view of the IP in that row. When
+  its traffic passes several interfaces, such as a bond and its members, the
+  busiest one is shown.

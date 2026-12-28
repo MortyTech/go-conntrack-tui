@@ -7,12 +7,12 @@ import (
 	"sync"
 )
 
-// ipRow counts the connections of one IP. counts is indexed like
+// ipRow has the numbers of one IP. For connections, counts is indexed like
 // flowStore.states and may be shorter.
 type ipRow struct {
 	ip     netip.Addr
-	total  int
-	counts []int
+	total  int64
+	counts []int64
 }
 
 type trackedFlow struct {
@@ -66,7 +66,7 @@ func (s *flowStore) set(key flowKey, ips []netip.Addr, state string) {
 			s.rows[ip] = row
 		}
 		if len(row.counts) <= index {
-			row.counts = append(row.counts, make([]int, index+1-len(row.counts))...)
+			row.counts = append(row.counts, make([]int64, index+1-len(row.counts))...)
 		}
 		row.counts[index]++
 		row.total++
@@ -111,7 +111,7 @@ func (s *flowStore) snapshot() ([]ipRow, []string) {
 
 	width := len(s.states)
 	rows := make([]ipRow, 0, len(s.rows))
-	counts := make([]int, len(s.rows)*width)
+	counts := make([]int64, len(s.rows)*width)
 	for _, row := range s.rows {
 		c := counts[:width:width]
 		counts = counts[width:]

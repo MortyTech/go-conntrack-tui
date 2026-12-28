@@ -12,10 +12,6 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"time"
-
-	"github.com/gdamore/tcell/v2"
-	"github.com/rivo/tview"
 )
 
 var tcpStates = map[uint8]string{
@@ -23,8 +19,6 @@ var tcpStates = map[uint8]string{
 	4: "FIN_WAIT", 5: "CLOSE_WAIT", 6: "LAST_ACK", 7: "TIME_WAIT",
 	8: "CLOSE", 9: "LISTEN",
 }
-
-const baseTitle = " Real-Time Network Conntrack Monitor (Sorted by TOTAL) "
 
 type TargetMatcher struct {
 	ips     []netip.Addr
@@ -52,32 +46,11 @@ func main() {
 		log.Fatalf("Failed to start conntrack monitoring (root or CAP_NET_ADMIN is required): %v", err)
 	}
 
-	app := tview.NewApplication()
-	table := tview.NewTable().
-		SetBorders(true).
-		SetFixed(1, 0).
-		SetSelectable(true, false)
-
-	// Low-contrast selection block prevents text elements from shifting to unreadable black counters
-	table.SetSelectedStyle(tcell.StyleDefault.
-		Background(tcell.ColorDarkSlateGray).
-		Foreground(tcell.ColorWhite))
-
-	table.SetBorder(true).SetTitle(baseTitle).SetTitleAlign(tview.AlignLeft)
-
-	// Global shortcut handling to exit cleanly on 'q' or 'Q'
-	app.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
-		if event.Rune() == 'q' || event.Rune() == 'Q' {
-			app.Stop()
-			return nil
-		}
-		return event
-	})
-
+	screen := newUI(mon)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	go runUIUpdater(ctx, app, table, mon)
+	go screen.update(ctx)
 	go mon.run(ctx, sess)
 
 	sigCh := make(chan os.Signal, 1)
@@ -85,36 +58,11 @@ func main() {
 	go func() {
 		<-sigCh
 		cancel()
-		app.Stop()
+		screen.app.Stop()
 	}()
 
-	if err := app.SetRoot(table, true).Run(); err != nil {
+	if err := screen.run(); err != nil {
 		log.Fatalf("Error running TUI application: %v", err)
-	}
-}
-
-func runUIUpdater(ctx context.Context, app *tview.Application, table *tview.Table, mon *monitor) {
-	for {
-		start := time.Now()
-		view := newTableView(mon.flows.snapshot())
-		title := baseTitle
-		if status := mon.status(); status != "" {
-			title += "- " + status + " "
-		}
-		app.QueueUpdateDraw(func() {
-			row, col := table.GetSelection()
-			table.SetContent(view)
-			table.SetTitle(title)
-			table.Select(max(1, min(row, len(view.rows))), col)
-		})
-
-		// Refresh every second, or less often when there are so many IPs that
-		// preparing the view takes long.
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(max(time.Second, 4*time.Since(start))):
-		}
 	}
 }
 
