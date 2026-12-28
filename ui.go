@@ -36,7 +36,9 @@ type ui struct {
 	mu      sync.Mutex
 	options options
 
-	shown options // what the table shows; used only while drawing
+	// What the table shows; used only while drawing.
+	shown   options
+	ipWidth int
 }
 
 func newUI(mon *monitor) *ui {
@@ -181,6 +183,14 @@ func (u *ui) show(view *tableView, title string, opts options) {
 	if opts != u.currentOptions() {
 		return // a newer update is on its way
 	}
+	// The IP column only grows, so that the table does not move whenever a long
+	// address comes or goes.
+	if opts.traffic != u.shown.traffic {
+		u.ipWidth = 0
+	}
+	u.ipWidth = max(u.ipWidth, view.ipWidth)
+	view.ipWidth = u.ipWidth
+
 	row, col := u.table.GetSelection()
 	u.table.SetContent(view)
 	u.table.SetTitle(title)

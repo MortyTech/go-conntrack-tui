@@ -206,3 +206,24 @@ func TestFormatBits(t *testing.T) {
 		}
 	}
 }
+
+func TestTrafficWidth(t *testing.T) {
+	var want []int
+	for _, n := range []int64{0, 7, 999, 1500, 999_949, 88_000_000, 999_900_000, 40_000_000_000} {
+		v := newTrafficView([]ipRow{{
+			ip: netip.MustParseAddr("10.0.0.1"), total: n, counts: []int64{n, n, n / 1000, n / 1000},
+		}})
+		for r := range v.GetRowCount() {
+			var got []int
+			for c := range v.GetColumnCount() {
+				got = append(got, len(v.GetCell(r, c).Text))
+			}
+			if want == nil {
+				want = got
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("rate %d, row %d: widths %v, want %v", n, r, got, want)
+			}
+		}
+	}
+}

@@ -280,11 +280,15 @@ func trafficRates(before, after map[trafficKey]trafficCount, elapsed time.Durati
 	return rows
 }
 
+// bitsWidth is the longest result of formatBits.
+const bitsWidth = len("999.9 Mbps")
+
+// The widths are fixed, so that the table does not move while rates change.
 var trafficColumns = []column{
-	{name: "SENT", index: 0, width: 10, format: formatBits},
-	{name: "RECEIVED", index: 1, width: 10, format: formatBits},
-	{name: "SENT pps", index: 2, format: formatNumber},
-	{name: "RECEIVED pps", index: 3, format: formatNumber},
+	{name: "SENT", index: 0, width: bitsWidth, right: true, format: formatBits},
+	{name: "RECEIVED", index: 1, width: bitsWidth, right: true, format: formatBits},
+	{name: "SENT pps", index: 2, width: len("RECEIVED pps"), right: true, format: formatNumber},
+	{name: "RECEIVED pps", index: 3, width: len("RECEIVED pps"), right: true, format: formatNumber},
 }
 
 func formatBits(n int64) string {

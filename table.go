@@ -15,6 +15,7 @@ type column struct {
 	index  int // in ipRow.counts
 	width  int // at least; it grows to fit the name and the highest number
 	format func(int64) string
+	right  bool // align to the right
 }
 
 func formatNumber(n int64) string { return strconv.FormatInt(n, 10) }
@@ -41,7 +42,7 @@ func newTableView(rows []ipRow, columns []column, formatTotal func(int64) string
 	v := &tableView{
 		rows:    rows,
 		columns: slices.Clone(columns),
-		ipWidth: len("Target IP"),
+		ipWidth: len("255.255.255.255"),
 		total:   column{name: "TOTAL", format: formatTotal},
 	}
 	for _, row := range rows {
@@ -81,7 +82,7 @@ func newConnectionView(rows []ipRow, states []string) *tableView {
 // newTrafficView shows the rates from trafficMeter.sample.
 func newTrafficView(rows []ipRow) *tableView {
 	v := newTableView(rows, trafficColumns, formatBits)
-	v.total.width = 10
+	v.total.width, v.total.right = bitsWidth, true
 	return v
 }
 
@@ -93,7 +94,7 @@ func (v *tableView) GetCell(row, col int) *tview.TableCell {
 		return nil
 	}
 	header := row == 0
-	text, width, color := "", 0, tcell.ColorYellow
+	text, width, right, color := "", 0, false, tcell.ColorYellow
 	switch {
 	case col == 0:
 		text, width = "Target IP", v.ipWidth
@@ -102,17 +103,22 @@ func (v *tableView) GetCell(row, col int) *tview.TableCell {
 		}
 	case col <= len(v.columns):
 		c := v.columns[col-1]
-		text, width = c.name, c.width
+		text, width, right = c.name, c.width, c.right
 		if !header {
 			text, color = c.format(v.rows[row-1].counts[c.index]), tcell.ColorGreen
 		}
 	default:
-		text, width, color = v.total.name, v.total.width, tcell.ColorAqua
+		text, width, right, color = v.total.name, v.total.width, v.total.right, tcell.ColorAqua
 		if !header {
 			text = v.total.format(v.rows[row-1].total)
 		}
 	}
 	// Equal widths keep the columns from moving while scrolling.
-	text += strings.Repeat(" ", max(0, width-len(text)))
+	padding := strings.Repeat(" ", max(0, width-len(text)))
+	if right {
+		text = padding + text
+	} else {
+		text += padding
+	}
 	return tview.NewTableCell(text).SetTextColor(color).SetSelectable(!header)
 }
