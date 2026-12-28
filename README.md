@@ -2,8 +2,8 @@
 
 Real-time, event-driven connection monitor for Linux. It follows the kernel's
 conntrack events over netlink and shows, for each target IP, how many
-connections are in each state, sorted by the total. Press `t` to see which IPs
-have the most traffic instead.
+connections are in each state, sorted by the total or any other column. Press
+`t` to see which IPs have the most traffic instead.
 
 ![Connections per target IP and state](docs/screenshot.png)
 
@@ -78,8 +78,10 @@ sudo setcap cap_net_admin,cap_net_raw,cap_bpf+ep ./goconntrack
 
 | Key | Action |
 | --- | --- |
-| Arrow keys | Move through the list |
+| Up and down | Move through the list |
 | `t` | Switch between connections and traffic |
+| Left and right | Choose the column to sort by, marked with `▼` or `▲` |
+| `r` | Reverse the order |
 | `/` | Filter the list by part of an IP (`172.16.`) or a subnet (`172.16.0.0/16`) |
 | `Enter` | Close the filter line and keep the filter |
 | `Esc` | Remove the filter |

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ti-mo/conntrack"
 )
@@ -45,12 +46,13 @@ func apply(m *monitor, event conntrack.Event) {
 
 // counts returns what the table shows: the columns, and the cells of each row.
 func counts(m *monitor) [][]string {
-	v := newConnectionView(m.flows.snapshot())
+	rows, states := m.flows.snapshot()
+	v := newConnectionView(rows, states, sorting{column: totalColumn})
 	var out [][]string
 	for r := range v.GetRowCount() {
 		var row []string
 		for c := range v.GetColumnCount() {
-			row = append(row, strings.TrimSpace(v.GetCell(r, c).Text))
+			row = append(row, strings.TrimRight(v.GetCell(r, c).Text, " ▼"))
 		}
 		out = append(out, row)
 	}
@@ -212,11 +214,11 @@ func TestTrafficWidth(t *testing.T) {
 	for _, n := range []int64{0, 7, 999, 1500, 999_949, 88_000_000, 999_900_000, 40_000_000_000} {
 		v := newTrafficView([]ipRow{{
 			ip: netip.MustParseAddr("10.0.0.1"), total: n, counts: []int64{n, n, n / 1000, n / 1000},
-		}})
+		}}, sorting{column: []string{totalColumn, "SENT", ipColumn, "RECEIVED pps"}[n%4]})
 		for r := range v.GetRowCount() {
 			var got []int
 			for c := range v.GetColumnCount() {
-				got = append(got, len(v.GetCell(r, c).Text))
+				got = append(got, utf8.RuneCountInString(v.GetCell(r, c).Text))
 			}
 			if want == nil {
 				want = got
@@ -224,6 +226,53 @@ func TestTrafficWidth(t *testing.T) {
 			if !slices.Equal(got, want) {
 				t.Errorf("rate %d, row %d: widths %v, want %v", n, r, got, want)
 			}
+		}
+	}
+}
+
+func TestSorting(t *testing.T) {
+	view := func(by sorting) *tableView {
+		return newConnectionView([]ipRow{
+			{ip: netip.MustParseAddr("10.0.0.10"), total: 9, counts: []int64{9, 0, 0}},
+			{ip: netip.MustParseAddr("10.0.0.9"), total: 5, counts: []int64{1, 4, 0}},
+			{ip: netip.MustParseAddr("10.0.0.1"), total: 5, counts: []int64{5, 0, 0}},
+		}, []string{"UDP", "SYN_RECV", "CLOSE"}, by)
+	}
+	for _, test := range []struct {
+		by      sorting
+		ips     string
+		header  string
+		columns string
+	}{
+		{sorting{totalColumn, false}, "10 1 9", "TOTAL▼", "SYN_RECV UDP TOTAL"},
+		{sorting{totalColumn, true}, "1 9 10", "TOTAL▲", "SYN_RECV UDP TOTAL"},
+		{sorting{"SYN_RECV", false}, "9 10 1", "SYN_RECV▼", "SYN_RECV UDP TOTAL"},
+		{sorting{ipColumn, false}, "1 9 10", "Target IP▲", "SYN_RECV UDP TOTAL"},
+		{sorting{ipColumn, true}, "10 9 1", "Target IP▼", "SYN_RECV UDP TOTAL"},
+		// The sorted column stays while it has no connections, or no longer exists.
+		{sorting{"CLOSE", false}, "10 1 9", "CLOSE▼", "CLOSE SYN_RECV UDP TOTAL"},
+		{sorting{"LAST_ACK", false}, "10 1 9", "LAST_ACK▼", "LAST_ACK SYN_RECV UDP TOTAL"},
+	} {
+		v := view(test.by)
+		var ips []string
+		for _, row := range v.rows {
+			ips = append(ips, strings.TrimPrefix(row.ip.String(), "10.0.0."))
+		}
+		if got := strings.Join(ips, " "); got != test.ips {
+			t.Errorf("%v: order %q, want %q", test.by, got, test.ips)
+		}
+		if got := strings.TrimSpace(v.GetCell(0, v.sortedColumn()).Text); got != test.header {
+			t.Errorf("%v: header %q, want %q", test.by, got, test.header)
+		}
+		if got := strings.Join(v.names()[1:], " "); got != test.columns {
+			t.Errorf("%v: columns %q, want %q", test.by, got, test.columns)
+		}
+	}
+
+	v := view(sorting{column: totalColumn}) // widths 15, 9, 5 and 6
+	for width, want := range map[int]int{100: 0, 39: 0, 38: 1, 29: 1, 28: 2, 5: 2} {
+		if got := v.scrollTo(3, width); got != want {
+			t.Errorf("scrollTo(3, %d) = %d, want %d", width, got, want)
 		}
 	}
 }

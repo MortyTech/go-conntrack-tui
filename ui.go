@@ -14,14 +14,25 @@ import (
 )
 
 const (
-	connectionTitle = " Real-Time Network Conntrack Monitor (Sorted by TOTAL) "
-	trafficTitle    = " Real-Time Network Traffic Monitor (Sorted by TOTAL) "
+	connectionTitle = " Real-Time Network Conntrack Monitor "
+	trafficTitle    = " Real-Time Network Traffic Monitor "
 )
 
 // options are what the user chose with the keyboard.
 type options struct {
 	filter  string
 	traffic bool // show traffic instead of connections
+
+	// Each view keeps its own sorting.
+	connectionSorting, trafficSorting sorting
+}
+
+// sorting returns the sorting of the view that is shown.
+func (o *options) sorting() *sorting {
+	if o.traffic {
+		return &o.trafficSorting
+	}
+	return &o.connectionSorting
 }
 
 type ui struct {
@@ -38,6 +49,7 @@ type ui struct {
 
 	// What the table shows; used only while drawing.
 	shown   options
+	view    *tableView
 	ipWidth int
 }
 
@@ -46,11 +58,15 @@ func newUI(mon *monitor) *ui {
 		app:     tview.NewApplication(),
 		mon:     mon,
 		refresh: make(chan struct{}, 1),
+		options: options{
+			connectionSorting: sorting{column: totalColumn},
+			trafficSorting:    sorting{column: totalColumn},
+		},
 	}
 
 	u.table = tview.NewTable().
 		SetBorders(true).
-		SetFixed(1, 0).
+		SetFixed(1, 1).
 		SetSelectable(true, false)
 	// Low-contrast selection block prevents text elements from shifting to unreadable black counters
 	u.table.SetSelectedStyle(tcell.StyleDefault.
@@ -89,12 +105,31 @@ func (u *ui) tableKey(event *tcell.EventKey) *tcell.EventKey {
 		u.app.SetFocus(u.input)
 	case event.Rune() == 't' || event.Rune() == 'T':
 		u.change(func(o *options) { o.traffic = !o.traffic })
+	case event.Rune() == 'r' || event.Rune() == 'R':
+		u.change(func(o *options) { o.sorting().reversed = !o.sorting().reversed })
+	case event.Key() == tcell.KeyLeft || event.Rune() == 'h':
+		u.moveSorting(-1)
+	case event.Key() == tcell.KeyRight || event.Rune() == 'l':
+		u.moveSorting(1)
 	case event.Key() == tcell.KeyEscape:
 		u.input.SetText("")
 	default:
 		return event
 	}
 	return nil
+}
+
+// moveSorting sorts by the column that is the given number of columns away.
+func (u *ui) moveSorting(by int) {
+	if u.view == nil {
+		return
+	}
+	names := u.view.names()
+	u.change(func(o *options) {
+		if i := slices.Index(names, o.sorting().column); i >= 0 && i+by >= 0 && i+by < len(names) {
+			*o.sorting() = sorting{column: names[i+by]}
+		}
+	})
 }
 
 // change changes the options and shows the result at once.
@@ -151,6 +186,7 @@ func (u *ui) update(ctx context.Context) {
 			status = u.mon.status()
 			rows, states = u.mon.flows.snapshot()
 		}
+		title += fmt.Sprintf("(Sorted by %s) ", opts.sorting().column)
 		if status != "" {
 			title += "- " + tview.Escape(status) + " "
 		}
@@ -162,9 +198,9 @@ func (u *ui) update(ctx context.Context) {
 
 		var view *tableView
 		if opts.traffic {
-			view = newTrafficView(rows)
+			view = newTrafficView(rows, *opts.sorting())
 		} else {
-			view = newConnectionView(rows, states)
+			view = newConnectionView(rows, states, *opts.sorting())
 		}
 		u.app.QueueUpdateDraw(func() { u.show(view, title, opts) })
 
@@ -191,7 +227,9 @@ func (u *ui) show(view *tableView, title string, opts options) {
 	u.ipWidth = max(u.ipWidth, view.ipWidth)
 	view.ipWidth = u.ipWidth
 
-	row, col := u.table.GetSelection()
+	u.view = view
+
+	row, _ := u.table.GetSelection()
 	u.table.SetContent(view)
 	u.table.SetTitle(title)
 	// Moving the selection in a table without selectable rows never ends.
@@ -201,7 +239,11 @@ func (u *ui) show(view *tableView, title string, opts options) {
 		row = 1
 		u.table.ScrollToBeginning()
 	}
-	u.table.Select(max(1, min(row, len(view.rows))), col)
+	u.table.Select(max(1, min(row, len(view.rows))), 0)
+
+	_, _, width, _ := u.table.GetInnerRect()
+	firstRow, _ := u.table.GetOffset()
+	u.table.SetOffset(firstRow, view.scrollTo(view.sortedColumn(), width))
 }
 
 // filterRows keeps the rows whose IP is in the subnet that filter names, or

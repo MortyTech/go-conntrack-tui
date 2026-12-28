@@ -11,6 +11,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/rlimit"
+	"github.com/gdamore/tcell/v2"
 	"golang.org/x/sys/unix"
 )
 
@@ -198,7 +199,8 @@ func trafficProgram(mapFD int) asm.Instructions {
 	)
 }
 
-// sample returns the current rates of each IP, indexed like trafficColumns.
+// sample returns the current rates of each IP, in the order of
+// trafficColumns.
 func (m *trafficMeter) sample() ([]ipRow, error) {
 	now := time.Now()
 	elapsed := now.Sub(m.lastTime)
@@ -280,15 +282,18 @@ func trafficRates(before, after map[trafficKey]trafficCount, elapsed time.Durati
 	return rows
 }
 
-// bitsWidth is the longest result of formatBits.
-const bitsWidth = len("999.9 Mbps")
+const (
+	bitsWidth = len("999.9 Mbps") // the longest result of formatBits
+	ppsWidth  = len("RECEIVED pps") + 1
+)
 
 // The widths are fixed, so that the table does not move while rates change.
 var trafficColumns = []column{
-	{name: "SENT", index: 0, width: bitsWidth, right: true, format: formatBits},
-	{name: "RECEIVED", index: 1, width: bitsWidth, right: true, format: formatBits},
-	{name: "SENT pps", index: 2, width: len("RECEIVED pps"), right: true, format: formatNumber},
-	{name: "RECEIVED pps", index: 3, width: len("RECEIVED pps"), right: true, format: formatNumber},
+	{name: "SENT", value: count(0), format: formatBits, width: bitsWidth, right: true, color: tcell.ColorGreen},
+	{name: "RECEIVED", value: count(1), format: formatBits, width: bitsWidth, right: true, color: tcell.ColorGreen},
+	{name: "SENT pps", value: count(2), format: formatNumber, width: ppsWidth, right: true, color: tcell.ColorGreen},
+	{name: "RECEIVED pps", value: count(3), format: formatNumber, width: ppsWidth, right: true, color: tcell.ColorGreen},
+	{name: totalColumn, value: total, format: formatBits, width: bitsWidth, right: true, color: tcell.ColorAqua},
 }
 
 func formatBits(n int64) string {
