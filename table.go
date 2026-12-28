@@ -1,0 +1,88 @@
+package main
+
+import (
+	"cmp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/gdamore/tcell/v2"
+	"github.com/rivo/tview"
+)
+
+type column struct {
+	name  string
+	index int // in ipRow.counts
+	width int
+}
+
+// tableView is the content of the table on screen. Cells are made only when
+// they are drawn, so that the number of rows does not slow down drawing.
+type tableView struct {
+	tview.TableContentReadOnly
+	rows       []ipRow
+	columns    []column
+	ipWidth    int
+	totalWidth int
+}
+
+// newTableView sorts rows by total and leaves out states without connections.
+func newTableView(rows []ipRow, states []string) *tableView {
+	slices.SortFunc(rows, func(a, b ipRow) int {
+		if c := cmp.Compare(b.total, a.total); c != 0 {
+			return c
+		}
+		return a.ip.Compare(b.ip)
+	})
+
+	v := &tableView{rows: rows, ipWidth: len("Target IP"), totalWidth: len("TOTAL")}
+	highest := make([]int, len(states))
+	for _, row := range rows {
+		v.ipWidth = max(v.ipWidth, len(row.ip.String()))
+		for i, n := range row.counts {
+			highest[i] = max(highest[i], n)
+		}
+	}
+	if len(rows) > 0 {
+		v.totalWidth = max(v.totalWidth, len(strconv.Itoa(rows[0].total)))
+	}
+	for i, name := range states {
+		if highest[i] > 0 {
+			v.columns = append(v.columns, column{name, i, max(len(name), len(strconv.Itoa(highest[i])))})
+		}
+	}
+	slices.SortFunc(v.columns, func(a, b column) int { return cmp.Compare(a.name, b.name) })
+	return v
+}
+
+func (v *tableView) GetRowCount() int    { return len(v.rows) + 1 }
+func (v *tableView) GetColumnCount() int { return len(v.columns) + 2 }
+
+func (v *tableView) GetCell(row, col int) *tview.TableCell {
+	if row < 0 || row > len(v.rows) || col < 0 || col > len(v.columns)+1 {
+		return nil
+	}
+	header := row == 0
+	text, width, color := "", 0, tcell.ColorYellow
+	switch {
+	case col == 0:
+		text, width = "Target IP", v.ipWidth
+		if !header {
+			text, color = v.rows[row-1].ip.String(), tcell.ColorWhite
+		}
+	case col <= len(v.columns):
+		c := v.columns[col-1]
+		text, width = c.name, c.width
+		if !header {
+			text, color = strconv.Itoa(v.rows[row-1].counts[c.index]), tcell.ColorGreen
+		}
+	default:
+		text, width, color = "TOTAL", v.totalWidth, tcell.ColorAqua
+		if !header {
+			text = strconv.Itoa(v.rows[row-1].total)
+		}
+	}
+	// Equal widths keep the columns from moving while scrolling.
+	text += strings.Repeat(" ", max(0, width-len(text)))
+	return tview.NewTableCell(text).SetTextColor(color).SetSelectable(!header)
+}

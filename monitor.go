@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -18,72 +18,17 @@ const (
 	readBufferSize = 64 << 20
 	reconnectDelay = time.Second
 
-	// reloadInterval is the time between full reloads of the table. They are
-	// needed because with nf_conntrack_events=2, the kernel default, there are
-	// no events for connections opened while nothing was listening, such as
-	// those older than this program.
-	reloadInterval = 10 * time.Second
+	// minReloadInterval is the shortest time between full reloads of the table.
+	// Events alone are not enough: with nf_conntrack_events=2, the kernel
+	// default, there are none for connections opened while nothing was
+	// listening, and the event for an expired connection can come much later.
+	minReloadInterval = 2 * time.Second
 )
-
-type trackedConnection struct {
-	matchedIPs []string
-	state      string
-}
-
-// flowStore holds the tracked connections by conntrack ID.
-type flowStore struct {
-	mu    sync.Mutex
-	flows map[uint32]trackedConnection
-}
-
-func (s *flowStore) set(id uint32, conn trackedConnection) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.flows[id] = conn
-}
-
-func (s *flowStore) remove(id uint32) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.flows, id)
-}
-
-func (s *flowStore) replace(flows map[uint32]trackedConnection) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.flows = flows
-}
-
-// counts returns the number of connections per IP and state, with the sum
-// under "TOTAL", and the sorted list of states in use.
-func (s *flowStore) counts() (map[string]map[string]int, []string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	matrix := make(map[string]map[string]int)
-	seen := make(map[string]bool)
-	var states []string
-	for _, conn := range s.flows {
-		if !seen[conn.state] {
-			seen[conn.state] = true
-			states = append(states, conn.state)
-		}
-		for _, ip := range conn.matchedIPs {
-			if matrix[ip] == nil {
-				matrix[ip] = make(map[string]int)
-			}
-			matrix[ip][conn.state]++
-			matrix[ip]["TOTAL"]++
-		}
-	}
-	sort.Strings(states)
-	return matrix, states
-}
 
 // monitor keeps a flowStore in step with the kernel's conntrack table.
 type monitor struct {
 	matcher TargetMatcher
-	flows   flowStore
+	flows   *flowStore
 
 	mu         sync.Mutex
 	statusText string
@@ -92,7 +37,7 @@ type monitor struct {
 func newMonitor(matcher TargetMatcher) *monitor {
 	return &monitor{
 		matcher: matcher,
-		flows:   flowStore{flows: make(map[uint32]trackedConnection)},
+		flows:   newFlowStore(),
 	}
 }
 
@@ -136,7 +81,7 @@ func (m *monitor) connect() (*session, error) {
 	}
 	sess := &session{conn: conn, events: events, errs: errs}
 
-	if err := m.loadTable(); err != nil {
+	if err := m.reload(sess); err != nil {
 		sess.close()
 		return nil, err
 	}
@@ -161,26 +106,45 @@ func (s *session) close() {
 	}
 }
 
-// loadTable replaces the tracked connections with the kernel's current table.
-func (m *monitor) loadTable() error {
-	conn, err := conntrack.Dial(nil)
-	if err != nil {
-		return fmt.Errorf("open netlink socket: %w", err)
-	}
-	defer conn.Close()
+// reload replaces the tracked connections with the kernel's current table. The
+// table can take a while to read, so events are still received meanwhile: they
+// are applied at once, and again on top of the new table.
+func (m *monitor) reload(sess *session) error {
+	table := newFlowStore()
+	loaded := make(chan error, 1)
+	go func() {
+		loaded <- dumpFlows(func(flow *flowInfo) {
+			if u, ok := m.track(flow); ok {
+				u.applyTo(table)
+			}
+		})
+	}()
 
-	table, err := conn.Dump(nil)
-	if err != nil {
-		return fmt.Errorf("dump conntrack table: %w", err)
-	}
-	flows := make(map[uint32]trackedConnection)
-	for _, flow := range table {
-		if tracked, ok := m.track(flow); ok {
-			flows[flow.ID] = tracked
+	var pending []update
+	var streamErr error
+	for {
+		select {
+		case event := <-sess.events:
+			if u, ok := m.convert(event); ok {
+				u.applyTo(m.flows)
+				pending = append(pending, u)
+			}
+		case err := <-sess.errs:
+			streamErr = streamError(err)
+		case err := <-loaded:
+			if err != nil {
+				return fmt.Errorf("read conntrack table: %w", err)
+			}
+			if streamErr != nil {
+				return streamErr
+			}
+			for _, u := range pending {
+				u.applyTo(table)
+			}
+			m.flows.replace(table)
+			return nil
 		}
 	}
-	m.flows.replace(flows)
-	return nil
 }
 
 // run applies events until ctx is done. When the event stream breaks, for
@@ -210,7 +174,7 @@ func (m *monitor) run(ctx context.Context, sess *session) {
 }
 
 func (m *monitor) consume(ctx context.Context, sess *session) error {
-	reload := time.NewTimer(reloadInterval)
+	reload := time.NewTimer(minReloadInterval)
 	defer reload.Stop()
 
 	for {
@@ -218,49 +182,77 @@ func (m *monitor) consume(ctx context.Context, sess *session) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case event := <-sess.events:
-			m.apply(event)
+			if u, ok := m.convert(event); ok {
+				u.applyTo(m.flows)
+			}
 		case <-reload.C:
-			// Events wait in the session's buffers meanwhile and are applied
-			// on top of the reloaded table.
 			start := time.Now()
-			if err := m.loadTable(); err != nil {
+			if err := m.reload(sess); err != nil {
 				return err
 			}
 			// Keep the load low when the table is so large that reading it
 			// takes long.
-			reload.Reset(max(reloadInterval, 10*time.Since(start)))
+			reload.Reset(max(minReloadInterval, 10*time.Since(start)))
 		case err := <-sess.errs:
-			if err == nil {
-				err = errors.New("event stream closed")
-			}
-			return err
+			return streamError(err)
 		}
 	}
 }
 
-func (m *monitor) apply(event conntrack.Event) {
-	if event.Flow == nil {
+func streamError(err error) error {
+	if err == nil {
+		return errors.New("event stream closed")
+	}
+	return err
+}
+
+// update is a change to one tracked connection. No IPs means that it is gone.
+type update struct {
+	key   flowKey
+	ips   []netip.Addr
+	state string
+}
+
+func (u update) applyTo(s *flowStore) {
+	if len(u.ips) == 0 {
+		s.remove(u.key)
 		return
 	}
+	s.set(u.key, u.ips, u.state)
+}
+
+// convert reports whether the event matters, and the change it makes.
+func (m *monitor) convert(event conntrack.Event) (update, bool) {
+	if event.Flow == nil {
+		return update{}, false
+	}
+	f := event.Flow
+	info := flowInfo{
+		id: f.ID,
+		ips: [4]netip.Addr{
+			f.TupleOrig.IP.SourceAddress, f.TupleOrig.IP.DestinationAddress,
+			f.TupleReply.IP.SourceAddress, f.TupleReply.IP.DestinationAddress,
+		},
+		proto: f.TupleOrig.Proto.Protocol,
+	}
+	if f.ProtoInfo.TCP != nil {
+		info.isTCP, info.tcpState = true, f.ProtoInfo.TCP.State
+	}
+	u, ok := m.track(&info)
 	switch event.Type {
 	case conntrack.EventNew, conntrack.EventUpdate:
-		if tracked, ok := m.track(*event.Flow); ok {
-			m.flows.set(event.Flow.ID, tracked)
-		}
+		return u, ok
 	case conntrack.EventDestroy:
-		m.flows.remove(event.Flow.ID)
+		return update{key: info.key()}, ok
 	}
+	return update{}, false
 }
 
 // track reports whether the flow matches a target, and how to count it.
-func (m *monitor) track(flow conntrack.Flow) (trackedConnection, bool) {
-	matched := m.matcher.getMatchedIPs(flow)
-	if len(matched) == 0 {
-		return trackedConnection{}, false
+func (m *monitor) track(flow *flowInfo) (update, bool) {
+	ips := m.matcher.match(flow.ips)
+	if len(ips) == 0 {
+		return update{}, false
 	}
-	ips := make([]string, 0, len(matched))
-	for _, ip := range matched {
-		ips = append(ips, ip.String())
-	}
-	return trackedConnection{matchedIPs: ips, state: getFlowStateName(flow)}, true
+	return update{key: flow.key(), ips: ips, state: flow.stateName()}, true
 }

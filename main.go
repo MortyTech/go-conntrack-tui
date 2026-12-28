@@ -9,14 +9,13 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
-	"github.com/ti-mo/conntrack"
 )
 
 var tcpStates = map[uint8]string{
@@ -57,8 +56,7 @@ func main() {
 	table := tview.NewTable().
 		SetBorders(true).
 		SetFixed(1, 0).
-		SetSelectable(true, false).
-		SetEvaluateAllRows(true)
+		SetSelectable(true, false)
 
 	// Low-contrast selection block prevents text elements from shifting to unreadable black counters
 	table.SetSelectedStyle(tcell.StyleDefault.
@@ -96,76 +94,26 @@ func main() {
 }
 
 func runUIUpdater(ctx context.Context, app *tview.Application, table *tview.Table, mon *monitor) {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-
 	for {
+		start := time.Now()
+		view := newTableView(mon.flows.snapshot())
+		title := baseTitle
+		if status := mon.status(); status != "" {
+			title += "- " + status + " "
+		}
+		app.QueueUpdateDraw(func() {
+			row, col := table.GetSelection()
+			table.SetContent(view)
+			table.SetTitle(title)
+			table.Select(max(1, min(row, len(view.rows))), col)
+		})
+
+		// Refresh every second, or less often when there are so many IPs that
+		// preparing the view takes long.
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			matrix, activeStates := mon.flows.counts()
-			title := baseTitle
-			if status := mon.status(); status != "" {
-				title += "- " + status + " "
-			}
-
-			var sortedIPs []string
-			for ip := range matrix {
-				sortedIPs = append(sortedIPs, ip)
-			}
-
-			sort.Slice(sortedIPs, func(i, j int) bool {
-				totalI := matrix[sortedIPs[i]]["TOTAL"]
-				totalJ := matrix[sortedIPs[j]]["TOTAL"]
-				if totalI != totalJ {
-					return totalI > totalJ
-				}
-				return sortedIPs[i] < sortedIPs[j]
-			})
-
-			app.QueueUpdateDraw(func() {
-				selectedRow, selectedCol := table.GetSelection()
-				table.Clear()
-				table.SetTitle(title)
-
-				// Headers Row
-				table.SetCell(0, 0, tview.NewTableCell("Target IP").SetTextColor(tcell.ColorYellow).SetSelectable(false))
-				colIndex := 1
-				for _, state := range activeStates {
-					table.SetCell(0, colIndex, tview.NewTableCell(state).SetTextColor(tcell.ColorYellow).SetSelectable(false))
-					colIndex++
-				}
-				table.SetCell(0, colIndex, tview.NewTableCell("TOTAL").SetTextColor(tcell.ColorAqua).SetSelectable(false))
-
-				// Data Rows
-				for rowIndex, ip := range sortedIPs {
-					displayRow := rowIndex + 1
-					stats := matrix[ip]
-
-					// Target IP - Clean White Text
-					table.SetCell(displayRow, 0, tview.NewTableCell(ip).SetTextColor(tcell.ColorWhite))
-
-					// Metrics Columns - Vibrant Green Text
-					cIdx := 1
-					for _, state := range activeStates {
-						val := stats[state]
-						table.SetCell(displayRow, cIdx, tview.NewTableCell(fmt.Sprintf("%d", val)).SetTextColor(tcell.ColorGreen))
-						cIdx++
-					}
-
-					// Total Column - High-readability Cyan Text
-					table.SetCell(displayRow, cIdx, tview.NewTableCell(fmt.Sprintf("%d", stats["TOTAL"])).SetTextColor(tcell.ColorAqua))
-				}
-
-				if selectedRow >= table.GetRowCount() {
-					selectedRow = table.GetRowCount() - 1
-				}
-				if selectedRow < 1 && table.GetRowCount() > 1 {
-					selectedRow = 1
-				}
-				table.Select(selectedRow, selectedCol)
-			})
+		case <-time.After(max(time.Second, 4*time.Since(start))):
 		}
 	}
 }
@@ -197,51 +145,35 @@ func parseTargets(input string) (TargetMatcher, error) {
 	return matcher, nil
 }
 
-func (tm *TargetMatcher) getMatchedIPs(flow conntrack.Flow) []netip.Addr {
-	endpoints := []netip.Addr{
-		flow.TupleOrig.IP.SourceAddress, flow.TupleOrig.IP.DestinationAddress,
-		flow.TupleReply.IP.SourceAddress, flow.TupleReply.IP.DestinationAddress,
-	}
-	seen := make(map[netip.Addr]bool)
+// match returns the different addresses in ips that are targets.
+func (tm *TargetMatcher) match(ips [4]netip.Addr) []netip.Addr {
 	var matches []netip.Addr
-
-	for _, ep := range endpoints {
-		if !ep.IsValid() || seen[ep] {
-			continue
-		}
-		for _, targetIP := range tm.ips {
-			if ep == targetIP {
-				seen[ep] = true
-				matches = append(matches, ep)
-				break
-			}
-		}
-		if !seen[ep] {
-			for _, subnet := range tm.subnets {
-				if subnet.Contains(ep) {
-					seen[ep] = true
-					matches = append(matches, ep)
-					break
-				}
-			}
+	for _, ip := range ips {
+		if ip.IsValid() && !slices.Contains(matches, ip) && tm.contains(ip) {
+			matches = append(matches, ip)
 		}
 	}
 	return matches
 }
 
-func getFlowStateName(flow conntrack.Flow) string {
-	if flow.ProtoInfo.TCP != nil {
-		if name, ok := tcpStates[flow.ProtoInfo.TCP.State]; ok {
+func (tm *TargetMatcher) contains(ip netip.Addr) bool {
+	return slices.Contains(tm.ips, ip) ||
+		slices.ContainsFunc(tm.subnets, func(p netip.Prefix) bool { return p.Contains(ip) })
+}
+
+func (f *flowInfo) stateName() string {
+	if f.isTCP {
+		if name, ok := tcpStates[f.tcpState]; ok {
 			return name
 		}
 		return "TCP_UNKNOWN"
 	}
-	switch flow.TupleOrig.Proto.Protocol {
+	switch f.proto {
 	case 17:
 		return "UDP"
 	case 1:
 		return "ICMP"
 	default:
-		return fmt.Sprintf("PROTO_%d", flow.TupleOrig.Proto.Protocol)
+		return fmt.Sprintf("PROTO_%d", f.proto)
 	}
 }

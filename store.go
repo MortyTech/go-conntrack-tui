@@ -1,0 +1,122 @@
+package main
+
+import (
+	"hash/maphash"
+	"net/netip"
+	"slices"
+	"sync"
+)
+
+// ipRow counts the connections of one IP. counts is indexed like
+// flowStore.states and may be shorter.
+type ipRow struct {
+	ip     netip.Addr
+	total  int
+	counts []int
+}
+
+type trackedFlow struct {
+	rows  []*ipRow
+	state int
+}
+
+// flowKey identifies a connection. The kernel's conntrack ID is only a 32-bit
+// hash, which repeats in large tables, so it is combined with a hash of the
+// original source and destination.
+type flowKey uint64
+
+var keySeed = maphash.MakeSeed()
+
+func (f *flowInfo) key() flowKey {
+	return flowKey(f.id)<<32 | flowKey(uint32(maphash.Comparable(keySeed, [2]netip.Addr(f.ips[:2]))))
+}
+
+// flowStore holds the tracked connections. The counts are
+// updated with every change, so reading them does not depend on the number of
+// connections.
+type flowStore struct {
+	mu     sync.Mutex
+	flows  map[flowKey]trackedFlow
+	rows   map[netip.Addr]*ipRow
+	states []string
+}
+
+func newFlowStore() *flowStore {
+	return &flowStore{
+		flows: make(map[flowKey]trackedFlow),
+		rows:  make(map[netip.Addr]*ipRow),
+	}
+}
+
+func (s *flowStore) set(key flowKey, ips []netip.Addr, state string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removeLocked(key)
+
+	index := slices.Index(s.states, state)
+	if index < 0 {
+		index = len(s.states)
+		s.states = append(s.states, state)
+	}
+	flow := trackedFlow{rows: make([]*ipRow, len(ips)), state: index}
+	for i, ip := range ips {
+		row := s.rows[ip]
+		if row == nil {
+			row = &ipRow{ip: ip}
+			s.rows[ip] = row
+		}
+		if len(row.counts) <= index {
+			row.counts = append(row.counts, make([]int, index+1-len(row.counts))...)
+		}
+		row.counts[index]++
+		row.total++
+		flow.rows[i] = row
+	}
+	s.flows[key] = flow
+}
+
+func (s *flowStore) remove(key flowKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removeLocked(key)
+}
+
+func (s *flowStore) removeLocked(key flowKey) {
+	flow, ok := s.flows[key]
+	if !ok {
+		return
+	}
+	delete(s.flows, key)
+	for _, row := range flow.rows {
+		row.counts[flow.state]--
+		row.total--
+		if row.total == 0 {
+			delete(s.rows, row.ip)
+		}
+	}
+}
+
+// replace takes over the contents of other, which must not be used afterwards.
+func (s *flowStore) replace(other *flowStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flows, s.rows, s.states = other.flows, other.rows, other.states
+}
+
+// snapshot returns a copy of the counts in no particular order, and the names
+// of the states that index them.
+func (s *flowStore) snapshot() ([]ipRow, []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	width := len(s.states)
+	rows := make([]ipRow, 0, len(s.rows))
+	counts := make([]int, len(s.rows)*width)
+	for _, row := range s.rows {
+		c := counts[:width:width]
+		counts = counts[width:]
+		copy(c, row.counts)
+		rows = append(rows, ipRow{ip: row.ip, total: row.total, counts: c})
+	}
+	return rows, slices.Clone(s.states)
+}

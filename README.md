@@ -66,7 +66,12 @@ sudo setcap cap_net_admin+ep ./goconntrack
 
 - A connection counts for every target IP it involves, so one between two
   targets appears in both rows.
-- The full table is reloaded about every 10 seconds, because the kernel does
-  not send events for connections that were opened before the program started.
+- The full table is reloaded every 2 seconds, or less often when it is so large
+  that reading it takes long. Events alone are not enough: the kernel sends none
+  for connections opened before the program started, and reports expired ones
+  late.
+- The size of the table does not matter much: with 250,000 connections it is
+  read in about a second, and memory use depends only on the connections that
+  match the targets.
 - If the kernel drops events under very high load, the title shows
   `reconnecting` and the counts are reloaded.
