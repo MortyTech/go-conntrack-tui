@@ -11,9 +11,24 @@ connections are in each state, sorted by the total.
 - Linux with conntrack active. The kernel only tracks connections when
   something needs it, such as a stateful firewall rule or NAT.
 - Root, or the `CAP_NET_ADMIN` capability.
-- Go 1.24 or later, to build.
+
+## Download
+
+Each [release](https://github.com/MortyTech/go-conntrack-tui/releases/latest)
+has a static binary, built by GitHub Actions, for these processors: `amd64`,
+`386`, `arm64`, `armv7`, `armv6`, `riscv64`, `ppc64le` and `s390x`. For example,
+for a common 64-bit Intel or AMD server:
+
+```bash
+curl -fLo goconntrack https://github.com/MortyTech/go-conntrack-tui/releases/latest/download/goconntrack-linux-amd64
+chmod +x goconntrack
+```
+
+`SHA256SUMS` in the release has the checksums.
 
 ## Build from source
+
+Go 1.24 or later is required.
 
 ```bash
 git clone https://github.com/MortyTech/go-conntrack-tui.git
