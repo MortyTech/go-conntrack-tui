@@ -73,5 +73,6 @@ sudo setcap cap_net_admin+ep ./goconntrack
 - The size of the table does not matter much: with 250,000 connections it is
   read in about a second, and memory use depends only on the connections that
   match the targets.
-- If the kernel drops events under very high load, the title shows
-  `reconnecting` and the counts are reloaded.
+- When connections change faster than the program can follow, such as during an
+  attack, the title shows `table only` and the counts come from reading the
+  table alone. Following live is tried again after 10 to 60 seconds.

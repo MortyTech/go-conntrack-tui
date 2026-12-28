@@ -47,7 +47,7 @@ func main() {
 	// Connect before the TUI takes over the terminal, so that startup errors
 	// (usually missing privileges) are printed normally.
 	mon := newMonitor(matcher)
-	sess, err := mon.connect()
+	sess, err := mon.start()
 	if err != nil {
 		log.Fatalf("Failed to start conntrack monitoring (root or CAP_NET_ADMIN is required): %v", err)
 	}
