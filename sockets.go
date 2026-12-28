@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 )
@@ -271,5 +272,12 @@ func processLabel(pid int, fallback string) string {
 	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
 		name = strings.TrimSpace(string(b))
 	}
+	// Processes choose their names, so these could contain terminal commands.
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, name)
 	return fmt.Sprintf("%s (%d)", name, pid)
 }

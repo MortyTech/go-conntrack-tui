@@ -89,6 +89,11 @@ func openProcessMeter() (*processMeter, error) {
 		m.close()
 		return nil, errs[0]
 	}
+	// Counting began while the other functions were still being attached.
+	if m.last, err = readMap[uint64, processCount](counts, 0); err != nil {
+		m.close()
+		return nil, err
+	}
 	m.lastTime = time.Now()
 	return m, nil
 }
