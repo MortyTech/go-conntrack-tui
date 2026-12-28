@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"net/netip"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -47,7 +48,7 @@ func apply(m *monitor, event conntrack.Event) {
 // counts returns what the table shows: the columns, and the cells of each row.
 func counts(m *monitor) [][]string {
 	rows, states := m.flows.snapshot()
-	v := newConnectionView(rows, states, sorting{column: totalColumn})
+	v := newConnectionView(ipColumn, rows, states, sorting{column: totalColumn})
 	var out [][]string
 	for r := range v.GetRowCount() {
 		var row []string
@@ -117,13 +118,13 @@ func message(typ uint16, body []byte) []byte {
 	return append(append(b, make([]byte, 10)...), body...)
 }
 
-func TestParseDump(t *testing.T) {
+func TestParseFlows(t *testing.T) {
 	const nested = 0x8000
 	src, dst := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("10.0.0.1")
 	tuple := func(typ uint16, a, b netip.Addr) []byte {
 		return attr(typ|nested,
 			attr(1|nested, attr(1, a.AsSlice()), attr(2, b.AsSlice())),
-			attr(2|nested, attr(1, []byte{6})))
+			attr(2|nested, attr(1, []byte{6}), attr(2, []byte{4, 0}), attr(3, []byte{1, 187})))
 	}
 	entry := message(msgCtNew, slices.Concat(make([]byte, 4),
 		tuple(attrTupleOrig, src, dst), tuple(attrTupleReply, dst, src),
@@ -131,24 +132,24 @@ func TestParseDump(t *testing.T) {
 		attr(attrID, []byte{0, 0, 1, 2})))
 
 	var got []flowInfo
-	collect := func(f *flowInfo) { got = append(got, *f) }
-	done, err := parseDump(slices.Concat(entry, entry), collect)
+	collect := flowMessage(func(f *flowInfo) { got = append(got, *f) })
+	done, err := parseMessages(slices.Concat(entry, entry), collect)
 	if done || err != nil {
 		t.Fatalf("done = %v, err = %v", done, err)
 	}
-	want := flowInfo{id: 258, ips: [4]netip.Addr{src, dst, dst, src}, proto: 6, isTCP: true, tcpState: 3}
+	want := flowInfo{id: 258, ips: [4]netip.Addr{src, dst, dst, src}, proto: 6, port: 443, isTCP: true, tcpState: 3}
 	if !slices.Equal(got, []flowInfo{want, want}) {
 		t.Errorf("got %+v, want twice %+v", got, want)
 	}
 
-	if done, err := parseDump(message(3, make([]byte, 4)), collect); !done || err != nil {
+	if done, err := parseMessages(message(3, make([]byte, 4)), collect); !done || err != nil {
 		t.Errorf("end of dump: done = %v, err = %v", done, err)
 	}
-	if _, err := parseDump(message(2, []byte{0xff, 0xff, 0xff, 0xff}), collect); err == nil {
+	if _, err := parseMessages(message(2, []byte{0xff, 0xff, 0xff, 0xff}), collect); err == nil {
 		t.Error("error message gave no error")
 	}
 	for n := range entry {
-		parseDump(entry[:n], collect) // must not panic
+		parseMessages(entry[:n], collect) // must not panic
 	}
 }
 
@@ -163,9 +164,9 @@ func TestFilterRows(t *testing.T) {
 		"2001:db8::/32": "2001:db8::1",
 		"nothing":       "",
 	} {
-		var rows []ipRow
+		var rows []tableRow
 		for _, ip := range []string{"172.16.0.1", "9.9.9.9", "172.16.9.9", "2001:db8::1"} {
-			rows = append(rows, ipRow{ip: netip.MustParseAddr(ip)})
+			rows = append(rows, tableRow{ip: netip.MustParseAddr(ip)})
 		}
 		var got []string
 		for _, row := range filterRows(rows, filter) {
@@ -212,9 +213,9 @@ func TestFormatBits(t *testing.T) {
 func TestTrafficWidth(t *testing.T) {
 	var want []int
 	for _, n := range []int64{0, 7, 999, 1500, 999_949, 88_000_000, 999_900_000, 40_000_000_000} {
-		v := newTrafficView([]ipRow{{
+		v := newTableView(ipColumn, []tableRow{{
 			ip: netip.MustParseAddr("10.0.0.1"), total: n, counts: []int64{n, n, n / 1000, n / 1000},
-		}}, sorting{column: []string{totalColumn, "SENT", ipColumn, "RECEIVED pps"}[n%4]})
+		}}, trafficColumns, sorting{column: []string{totalColumn, "SENT", ipColumn, "RECEIVED pps"}[n%4]})
 		for r := range v.GetRowCount() {
 			var got []int
 			for c := range v.GetColumnCount() {
@@ -232,7 +233,7 @@ func TestTrafficWidth(t *testing.T) {
 
 func TestSorting(t *testing.T) {
 	view := func(by sorting) *tableView {
-		return newConnectionView([]ipRow{
+		return newConnectionView(ipColumn, []tableRow{
 			{ip: netip.MustParseAddr("10.0.0.10"), total: 9, counts: []int64{9, 0, 0}},
 			{ip: netip.MustParseAddr("10.0.0.9"), total: 5, counts: []int64{1, 4, 0}},
 			{ip: netip.MustParseAddr("10.0.0.1"), total: 5, counts: []int64{5, 0, 0}},
@@ -273,6 +274,84 @@ func TestSorting(t *testing.T) {
 	for width, want := range map[int]int{100: 0, 39: 0, 38: 1, 29: 1, 28: 2, 5: 2} {
 		if got := v.scrollTo(3, width); got != want {
 			t.Errorf("scrollTo(3, %d) = %d, want %d", width, got, want)
+		}
+	}
+}
+
+func TestParseSocket(t *testing.T) {
+	msg := func(family uint8, local, remote string) []byte {
+		l, r := netip.MustParseAddrPort(local), netip.MustParseAddrPort(remote)
+		b := make([]byte, 72)
+		b[0], b[1] = family, 1
+		binary.BigEndian.PutUint16(b[4:], l.Port())
+		binary.BigEndian.PutUint16(b[6:], r.Port())
+		copy(b[8:24], l.Addr().AsSlice())
+		copy(b[24:40], r.Addr().AsSlice())
+		binary.NativeEndian.PutUint32(b[68:], 77)
+		return b
+	}
+	for _, test := range []struct {
+		family                   uint8
+		local, remote, wantLocal string
+	}{
+		{2, "10.0.0.1:443", "192.0.2.1:5000", "10.0.0.1:443"},
+		{10, "[2001:db8::1]:443", "[2001:db8::2]:5000", "[2001:db8::1]:443"},
+		{10, "[::ffff:10.0.0.1]:443", "[::ffff:192.0.2.1]:5000", "10.0.0.1:443"},
+	} {
+		s, state, inode, ok := parseSocket(msg(test.family, test.local, test.remote))
+		if !ok || state != 1 || inode != 77 || s.local.String() != test.wantLocal || s.remote.Port() != 5000 {
+			t.Errorf("%s: got %+v, state %d, inode %d, %v", test.local, s, state, inode, ok)
+		}
+	}
+	if _, _, _, ok := parseSocket(make([]byte, 71)); ok {
+		t.Error("short message was accepted")
+	}
+}
+
+func TestConntrackUsage(t *testing.T) {
+	dir := t.TempDir()
+	write := func(count, limit string) {
+		os.WriteFile(dir+"/nf_conntrack_count", []byte(count+"\n"), 0o600)
+		os.WriteFile(dir+"/nf_conntrack_max", []byte(limit+"\n"), 0o600)
+	}
+	if got := conntrackUsage(dir); got != "" {
+		t.Errorf("without conntrack: %q", got)
+	}
+	write("19034", "2097152")
+	if got := conntrackUsage(dir); got != "conntrack 19034/2097152 (0.9%)" {
+		t.Errorf("got %q", got)
+	}
+	write("80", "100")
+	if got := conntrackUsage(dir); got != "[red]conntrack 80/100 (80.0%)[-]" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestStateCounter(t *testing.T) {
+	var c stateCounter
+	c.add("a", 1, "UDP")
+	c.add("b", 2, "ESTABLISHED")
+	c.add("a", 1, "ESTABLISHED")
+	rows, states := c.result()
+	v := newConnectionView(processColumn, rows, states, sorting{column: totalColumn})
+	if len(v.rows) != 2 || v.rows[0].name != "a" || v.rows[0].total != 2 ||
+		!slices.Equal(v.rows[0].counts, []int64{1, 1}) || !slices.Equal(v.rows[1].counts, []int64{0, 1}) {
+		t.Errorf("rows = %+v", v.rows)
+	}
+	if got := filterRows(rows, "B"); len(got) != 1 || got[0].name != "b" {
+		t.Errorf("filtered = %+v", got)
+	}
+}
+
+func TestConnectionLabel(t *testing.T) {
+	from := netip.MustParseAddr("192.0.2.1")
+	for want, got := range map[string]string{
+		"192.0.2.1 → 10.0.0.1:443/tcp":     connectionLabel(from, netip.MustParseAddrPort("10.0.0.1:443"), 6),
+		"192.0.2.1 → 10.0.0.1 icmp":        connectionLabel(from, netip.MustParseAddrPort("10.0.0.1:0"), 1),
+		"192.0.2.1 → 10.0.0.1 protocol 47": connectionLabel(from, netip.MustParseAddrPort("10.0.0.1:0"), 47),
+	} {
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
 		}
 	}
 }

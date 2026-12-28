@@ -12,14 +12,15 @@ import (
 )
 
 const (
-	ipColumn    = "Target IP"
-	totalColumn = "TOTAL"
+	ipColumn      = "Target IP"
+	processColumn = "Process"
+	totalColumn   = "TOTAL"
 )
 
 // column describes a column of numbers.
 type column struct {
 	name   string
-	value  func(*ipRow) int64
+	value  func(*tableRow) int64
 	format func(int64) string
 	width  int  // at least; it grows to fit the name and the highest number
 	right  bool // align to the right
@@ -35,34 +36,36 @@ type sorting struct {
 
 func formatNumber(n int64) string { return strconv.FormatInt(n, 10) }
 
-func total(r *ipRow) int64 { return r.total }
+func total(r *tableRow) int64 { return r.total }
 
-// count returns the value of a column that shows ipRow.counts[index].
-func count(index int) func(*ipRow) int64 {
-	return func(r *ipRow) int64 { return r.counts[index] }
+// count returns the value of a column that shows tableRow.counts[index].
+func count(index int) func(*tableRow) int64 {
+	return func(r *tableRow) int64 { return r.counts[index] }
 }
 
-// tableView is the content of the table on screen: the address and then the
-// columns. Cells are made only when they are drawn, so that the number of rows
-// does not slow down drawing.
+// tableView is the content of the table on screen: the label, such as the IP,
+// and then the columns. Cells are made only when they are drawn, so that the
+// number of rows does not slow down drawing.
 type tableView struct {
 	tview.TableContentReadOnly
-	rows    []ipRow
-	columns []column
-	ipWidth int
-	sorting sorting
+	label      string // name of the first column
+	labelWidth int
+	rows       []tableRow
+	columns    []column
+	sorting    sorting
 }
 
-func newTableView(rows []ipRow, columns []column, by sorting) *tableView {
+func newTableView(label string, rows []tableRow, columns []column, by sorting) *tableView {
 	v := &tableView{
-		rows:    rows,
-		columns: slices.Clone(columns),
-		ipWidth: len("255.255.255.255"),
-		sorting: by,
+		label:      label,
+		labelWidth: len("255.255.255.255"),
+		rows:       rows,
+		columns:    slices.Clone(columns),
+		sorting:    by,
 	}
 	v.sort()
 	for i := range rows {
-		v.ipWidth = max(v.ipWidth, len(rows[i].ip.String()))
+		v.labelWidth = max(v.labelWidth, utf8.RuneCountInString(rows[i].label()))
 	}
 	for i := range v.columns {
 		c := &v.columns[i]
@@ -72,20 +75,43 @@ func newTableView(rows []ipRow, columns []column, by sorting) *tableView {
 	return v
 }
 
-// sort sorts the rows. Equal ones are sorted by total and then by address.
+// sort sorts the rows. Equal ones are sorted by total and then by label.
 func (v *tableView) sort() {
 	sign := -1
 	if v.sorting.reversed {
 		sign = 1
 	}
-	compare := func(a, b *ipRow) int { return -sign * a.ip.Compare(b.ip) }
-	if i := v.sortedColumn(); i > 0 {
-		value := v.columns[i-1].value
-		compare = func(a, b *ipRow) int { return sign * cmp.Compare(value(a), value(b)) }
+	col := v.sortedColumn()
+	// Sorting numbers is much faster than sorting whole rows, and with very many
+	// rows this takes the most time of all.
+	type item struct {
+		value, total int64
+		index        int32
 	}
-	slices.SortFunc(v.rows, func(a, b ipRow) int {
-		return cmp.Or(compare(&a, &b), cmp.Compare(b.total, a.total), a.ip.Compare(b.ip))
+	items := make([]item, len(v.rows))
+	for i := range v.rows {
+		items[i] = item{total: v.rows[i].total, index: int32(i)}
+		if col > 0 {
+			items[i].value = v.columns[col-1].value(&v.rows[i])
+		}
+	}
+	slices.SortFunc(items, func(a, b item) int {
+		if col == 0 {
+			return -sign * v.rows[a.index].compareLabel(&v.rows[b.index])
+		}
+		if a.value != b.value {
+			return sign * cmp.Compare(a.value, b.value)
+		}
+		if a.total != b.total {
+			return cmp.Compare(b.total, a.total)
+		}
+		return v.rows[a.index].compareLabel(&v.rows[b.index])
 	})
+	sorted := make([]tableRow, len(items))
+	for i, item := range items {
+		sorted[i] = v.rows[item.index]
+	}
+	v.rows = sorted
 }
 
 // sortedColumn returns the position of the column that the rows are sorted by.
@@ -93,7 +119,7 @@ func (v *tableView) sortedColumn() int { return max(0, slices.Index(v.names(), v
 
 // names returns the names of all columns.
 func (v *tableView) names() []string {
-	names := []string{ipColumn}
+	names := []string{v.label}
 	for _, c := range v.columns {
 		names = append(names, c.name)
 	}
@@ -107,7 +133,7 @@ func (v *tableView) scrollTo(col, width int) int {
 		return 0
 	}
 	// Every column has a border on its right, and the first also on its left.
-	used := v.ipWidth + 2
+	used := v.labelWidth + 2
 	for _, c := range v.columns[:col] {
 		used += c.width + 1
 	}
@@ -119,7 +145,7 @@ func (v *tableView) scrollTo(col, width int) int {
 	return skip
 }
 
-func highest(rows []ipRow, value func(*ipRow) int64) int64 {
+func highest(rows []tableRow, value func(*tableRow) int64) int64 {
 	var n int64
 	for i := range rows {
 		n = max(n, value(&rows[i]))
@@ -129,27 +155,22 @@ func highest(rows []ipRow, value func(*ipRow) int64) int64 {
 
 // newConnectionView shows the number of connections in each state that is in
 // use, and in the one that the rows are sorted by.
-func newConnectionView(rows []ipRow, states []string, by sorting) *tableView {
+func newConnectionView(label string, rows []tableRow, states []string, by sorting) *tableView {
 	var columns []column
 	for i, name := range states {
 		if name == by.column || highest(rows, count(i)) > 0 {
 			columns = append(columns, column{name: name, value: count(i)})
 		}
 	}
-	if by.column != ipColumn && by.column != totalColumn && !slices.Contains(states, by.column) {
-		columns = append(columns, column{name: by.column, value: func(*ipRow) int64 { return 0 }})
+	if by.column != label && by.column != totalColumn && !slices.Contains(states, by.column) {
+		columns = append(columns, column{name: by.column, value: func(*tableRow) int64 { return 0 }})
 	}
 	slices.SortFunc(columns, func(a, b column) int { return cmp.Compare(a.name, b.name) })
 	for i := range columns {
 		columns[i].format, columns[i].color = formatNumber, tcell.ColorGreen
 	}
 	columns = append(columns, column{name: totalColumn, value: total, format: formatNumber, color: tcell.ColorAqua})
-	return newTableView(rows, columns, by)
-}
-
-// newTrafficView shows the rates from trafficMeter.sample.
-func newTrafficView(rows []ipRow, by sorting) *tableView {
-	return newTableView(rows, trafficColumns, by)
+	return newTableView(label, rows, columns, by)
 }
 
 func (v *tableView) GetRowCount() int    { return len(v.rows) + 1 }
@@ -159,7 +180,13 @@ func (v *tableView) GetCell(row, col int) *tview.TableCell {
 	if row < 0 || row > len(v.rows) || col < 0 || col > len(v.columns) {
 		return nil
 	}
-	c := column{name: ipColumn, width: v.ipWidth, color: tcell.ColorWhite}
+	text, color := v.cell(row, col)
+	return tview.NewTableCell(tview.Escape(text)).SetTextColor(color).SetSelectable(row > 0)
+}
+
+// cell returns the text of a cell, padded to the width of its column.
+func (v *tableView) cell(row, col int) (string, tcell.Color) {
+	c := column{name: v.label, width: v.labelWidth, color: tcell.ColorWhite}
 	if col > 0 {
 		c = v.columns[col-1]
 	}
@@ -176,7 +203,7 @@ func (v *tableView) GetCell(row, col int) *tview.TableCell {
 			color = tcell.ColorYellow
 		}
 	case col == 0:
-		text = v.rows[row-1].ip.String()
+		text = v.rows[row-1].label()
 	default:
 		text = c.format(c.value(&v.rows[row-1]))
 	}
@@ -188,7 +215,22 @@ func (v *tableView) GetCell(row, col int) *tview.TableCell {
 	} else {
 		text += padding
 	}
-	return tview.NewTableCell(text).SetTextColor(color).SetSelectable(row > 0)
+	return text, color
+}
+
+// label returns the text of the first column.
+func (r *tableRow) label() string {
+	if r.name != "" {
+		return r.name
+	}
+	return r.ip.String()
+}
+
+func (r *tableRow) compareLabel(other *tableRow) int {
+	if r.name != other.name {
+		return cmp.Compare(r.name, other.name)
+	}
+	return r.ip.Compare(other.ip)
 }
 
 // sortMark points down when the highest value is first.

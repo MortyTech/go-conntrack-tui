@@ -1,19 +1,25 @@
 # go-conntrack-tui
 
-Real-time, event-driven connection monitor for Linux. It follows the kernel's
-conntrack events over netlink and shows, for each target IP, how many
-connections are in each state, sorted by the total or any other column. Press
-`t` to see which IPs have the most traffic instead.
+Real-time, event-driven connection monitor for Linux, for when a server is under
+attack or suspiciously busy. It follows the kernel's conntrack events over
+netlink and shows how many connections each IP has in each state, and how full
+the conntrack table is. Press `t` to see the traffic instead, and `p` to see
+processes instead of IPs.
 
 ![Connections per target IP and state](docs/screenshot.png)
 
 ![Traffic per target IP](docs/traffic.png)
 
+![Connections per process and state](docs/processes.png)
+
 ## Requirements
 
 - Linux with conntrack active. The kernel only tracks connections when
   something needs it, such as a stateful firewall rule or NAT.
-- Root, or the `CAP_NET_ADMIN` capability.
+- Root. For the views by IP, some capabilities are enough (see below).
+- For traffic by process, Linux 5.5 or later with BTF, which common
+  distributions have, and a processor for which the kernel supports BPF
+  trampolines, such as `amd64` or `arm64` (Linux 6.0 or later).
 
 ## Download
 
@@ -45,32 +51,35 @@ the same CPU architecture. To build for ARM servers, add `GOARCH=arm64` before
 
 ## Usage
 
-```
-Usage of ./goconntrack:
-  -targets string
-    	Comma-separated target IPs or subnets
-```
-
-One subnet:
+Show all IPs:
 
 ```bash
-sudo ./goconntrack --targets 172.26.0.0/14
+sudo ./goconntrack
 ```
 
-One IP:
-
-```bash
-sudo ./goconntrack --targets 1.1.1.1
-```
-
-Subnets and IPs mixed:
+Only some IPs or subnets:
 
 ```bash
 sudo ./goconntrack --targets 9.9.9.9,1.1.1.1,172.16.0.0/16,10.0.0.0/8
 ```
 
-To run it without root, grant the capabilities to the binary once. The last two
-are only needed for the traffic view, and `cap_bpf` needs Linux 5.8 or later:
+Print the top 20 as text and exit, for example for a script or a log:
+
+```bash
+sudo ./goconntrack --once
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--targets` | Comma-separated IPs or subnets to show, all by default |
+| `--traffic` | Start with traffic instead of connections |
+| `--processes` | Start with processes instead of IPs |
+| `--once` | Print one table as text and exit. Works with the options above |
+| `--top` | Number of rows that `--once` prints, 20 by default |
+| `--version` | Print the version and exit |
+
+To use the views by IP without root, grant the capabilities to the binary once.
+The last two are only needed for traffic, and `cap_bpf` needs Linux 5.8 or later:
 
 ```bash
 sudo setcap cap_net_admin,cap_net_raw,cap_bpf+ep ./goconntrack
@@ -80,12 +89,30 @@ sudo setcap cap_net_admin,cap_net_raw,cap_bpf+ep ./goconntrack
 | --- | --- |
 | Up and down | Move through the list |
 | `t` | Switch between connections and traffic |
+| `p` | Switch between IPs and processes |
+| `Enter` | Show the connections of the selected IP or process: from where, to which address and port. `Esc` goes back |
 | Left and right | Choose the column to sort by, marked with `▼` or `▲` |
 | `r` | Reverse the order |
-| `/` | Filter the list by part of an IP (`172.16.`) or a subnet (`172.16.0.0/16`) |
-| `Enter` | Close the filter line and keep the filter |
+| `/` | Filter by part of an IP (`172.16.`), a subnet (`172.16.0.0/16`) or part of a process name. `Enter` keeps the filter |
 | `Esc` | Remove the filter |
 | `q` or `Ctrl+C` | Quit |
+
+## Processes
+
+- These views cover the connections and traffic of programs on this server, also
+  of those in containers. Traffic that the server only forwards has no process.
+- Connections come from the kernel's list of sockets, so the numbers can differ
+  from conntrack, which also remembers recently closed ones.
+- A connection that no process has any more, or that is not accepted yet, counts
+  for the process that listens on its port, or else for `(no process)`.
+- Traffic is the data that programs send and receive, without packet headers.
+  `--targets` does not apply to it.
+- Measuring traffic by process adds a little work to every send and receive. In a
+  test with nothing but tiny messages, programs became about 10% slower while
+  the view was open.
+- Run the program on the server itself, not in a container.
+- With many containers, reading all their sockets can take around a second. The
+  list is then refreshed less often. This happens only while the view is open.
 
 ## Notes
 
@@ -109,3 +136,7 @@ sudo setcap cap_net_admin,cap_net_raw,cap_bpf+ep ./goconntrack
 - `SENT` and `RECEIVED` are from the point of view of the IP in that row. When
   its traffic passes several interfaces, such as a bond and its members, the
   busiest one is shown.
+
+## License
+
+[MIT](LICENSE)

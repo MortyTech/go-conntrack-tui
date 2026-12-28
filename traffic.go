@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -18,6 +17,10 @@ import (
 // maxTrafficEntries limits the kernel memory used while an attack comes from
 // very many addresses. The least recently used ones are dropped first.
 const maxTrafficEntries = 1 << 18
+
+// minSampleTime is the shortest time to measure a rate over. When asked
+// earlier, for example because the user typed, the last rates are returned.
+const minSampleTime = 900 * time.Millisecond
 
 // trafficKey counts each interface and direction on its own, because the
 // kernel sees the same packet several times: on a bond and its members, on
@@ -41,7 +44,7 @@ type trafficMeter struct {
 
 	last     map[trafficKey]trafficCount
 	lastTime time.Time
-	rows     []ipRow
+	rows     []tableRow
 }
 
 func openTrafficMeter() (*trafficMeter, error) {
@@ -201,28 +204,29 @@ func trafficProgram(mapFD int) asm.Instructions {
 
 // sample returns the current rates of each IP, in the order of
 // trafficColumns.
-func (m *trafficMeter) sample() ([]ipRow, error) {
+func (m *trafficMeter) sample() ([]tableRow, error) {
 	now := time.Now()
 	elapsed := now.Sub(m.lastTime)
-	if elapsed < 900*time.Millisecond {
-		return slices.Clone(m.rows), nil // too short to measure
+	if elapsed < minSampleTime {
+		return m.rows, nil
 	}
-	counts, err := m.read()
+	counts, err := readMap[trafficKey, trafficCount](m.counts, len(m.last))
 	if err != nil {
 		return nil, err
 	}
 	m.rows = trafficRates(m.last, counts, elapsed)
 	m.last, m.lastTime = counts, now
-	return slices.Clone(m.rows), nil
+	return m.rows, nil
 }
 
-func (m *trafficMeter) read() (map[trafficKey]trafficCount, error) {
+// readMap returns the contents of a BPF map, which had about size entries.
+func readMap[K comparable, V any](m *ebpf.Map, size int) (map[K]V, error) {
 	const batch = 8192
-	counts := make(map[trafficKey]trafficCount, len(m.last))
-	keys, values := make([]trafficKey, batch), make([]trafficCount, batch)
+	counts := make(map[K]V, size)
+	keys, values := make([]K, batch), make([]V, batch)
 	var cursor ebpf.MapBatchCursor
 	for {
-		n, err := m.counts.BatchLookup(&cursor, keys, values, nil)
+		n, err := m.BatchLookup(&cursor, keys, values, nil)
 		for i := range n {
 			counts[keys[i]] = values[i]
 		}
@@ -234,9 +238,9 @@ func (m *trafficMeter) read() (map[trafficKey]trafficCount, error) {
 		}
 	}
 
-	var key trafficKey
-	var value trafficCount
-	entries := m.counts.Iterate()
+	var key K
+	var value V
+	entries := m.Iterate()
 	for entries.Next(&key, &value) {
 		counts[key] = value
 	}
@@ -247,17 +251,18 @@ func (m *trafficMeter) read() (map[trafficKey]trafficCount, error) {
 	return counts, nil
 }
 
+// perSecond returns the rate at which a counter grew.
+func perSecond(before, after uint64, elapsed time.Duration) int64 {
+	if after < before {
+		before = 0 // the entry was dropped and made again
+	}
+	return int64(float64(after-before) / elapsed.Seconds())
+}
+
 // trafficRates returns the rates between two readings. For each IP it takes the
 // interface with the highest rate, not the sum, because the same packets can
 // pass several interfaces.
-func trafficRates(before, after map[trafficKey]trafficCount, elapsed time.Duration) []ipRow {
-	perSecond := func(before, after uint64) int64 {
-		if after < before {
-			before = 0 // the entry was dropped and made again
-		}
-		return int64(float64(after-before) / elapsed.Seconds())
-	}
-
+func trafficRates(before, after map[trafficKey]trafficCount, elapsed time.Duration) []tableRow {
 	rates := make(map[[16]byte]*[4]int64)
 	for key, a := range after {
 		b := before[key]
@@ -269,15 +274,15 @@ func trafficRates(before, after map[trafficKey]trafficCount, elapsed time.Durati
 			rate = new([4]int64)
 			rates[key.IP] = rate
 		}
-		rate[0] = max(rate[0], 8*perSecond(b.SentBytes, a.SentBytes))
-		rate[1] = max(rate[1], 8*perSecond(b.ReceivedBytes, a.ReceivedBytes))
-		rate[2] = max(rate[2], perSecond(b.SentPackets, a.SentPackets))
-		rate[3] = max(rate[3], perSecond(b.ReceivedPackets, a.ReceivedPackets))
+		rate[0] = max(rate[0], 8*perSecond(b.SentBytes, a.SentBytes, elapsed))
+		rate[1] = max(rate[1], 8*perSecond(b.ReceivedBytes, a.ReceivedBytes, elapsed))
+		rate[2] = max(rate[2], perSecond(b.SentPackets, a.SentPackets, elapsed))
+		rate[3] = max(rate[3], perSecond(b.ReceivedPackets, a.ReceivedPackets, elapsed))
 	}
 
-	rows := make([]ipRow, 0, len(rates))
+	rows := make([]tableRow, 0, len(rates))
 	for ip, rate := range rates {
-		rows = append(rows, ipRow{ip: netip.AddrFrom16(ip).Unmap(), total: rate[0] + rate[1], counts: rate[:]})
+		rows = append(rows, tableRow{ip: netip.AddrFrom16(ip).Unmap(), total: rate[0] + rate[1], counts: rate[:]})
 	}
 	return rows
 }
@@ -295,6 +300,8 @@ var trafficColumns = []column{
 	{name: "RECEIVED pps", value: count(3), format: formatNumber, width: ppsWidth, right: true, color: tcell.ColorGreen},
 	{name: totalColumn, value: total, format: formatBits, width: bitsWidth, right: true, color: tcell.ColorAqua},
 }
+
+var processColumns = []column{trafficColumns[0], trafficColumns[1], trafficColumns[4]}
 
 func formatBits(n int64) string {
 	value := float64(n)

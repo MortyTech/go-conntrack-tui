@@ -20,33 +20,57 @@ var tcpStates = map[uint8]string{
 	8: "CLOSE", 9: "LISTEN",
 }
 
+// everything is the default for --targets.
+const everything = "0.0.0.0/0,::/0"
+
+// version is set when a release is built.
+var version = "development"
+
 type TargetMatcher struct {
 	ips     []netip.Addr
 	subnets []netip.Prefix
+	all     bool // every address matches
 }
 
 func main() {
-	targetsFlag := flag.String("targets", "", "Comma-separated target IPs or subnets")
+	targets := flag.String("targets", everything, "comma-separated IPs or subnets to show")
+	traffic := flag.Bool("traffic", false, "start with traffic instead of connections")
+	processes := flag.Bool("processes", false, "start with processes instead of IPs")
+	once := flag.Bool("once", false, "print one table as text and exit")
+	top := flag.Int("top", 20, "number of rows to print with --once")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 
-	if *targetsFlag == "" {
-		log.Fatal("Error: --targets flag is required.")
+	if *showVersion {
+		fmt.Println(version)
+		return
 	}
-
-	matcher, err := parseTargets(*targetsFlag)
+	if flag.NArg() > 0 {
+		log.Fatalf("Unexpected argument: %s", flag.Arg(0))
+	}
+	matcher, err := parseTargets(*targets)
 	if err != nil {
 		log.Fatalf("Failed to parse targets: %v", err)
+	}
+	matcher.all = *targets == everything
+	mon := newMonitor(matcher)
+	view := mode{traffic: *traffic, processes: *processes}
+
+	if *once {
+		if err := printOnce(os.Stdout, mon, view, max(0, *top)); err != nil {
+			log.Fatalf("Failed (root may be required): %v", err)
+		}
+		return
 	}
 
 	// Connect before the TUI takes over the terminal, so that startup errors
 	// (usually missing privileges) are printed normally.
-	mon := newMonitor(matcher)
 	sess, err := mon.start()
 	if err != nil {
 		log.Fatalf("Failed to start conntrack monitoring (root or CAP_NET_ADMIN is required): %v", err)
 	}
 
-	screen := newUI(mon)
+	screen := newUI(mon, view)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -105,7 +129,7 @@ func (tm *TargetMatcher) match(ips [4]netip.Addr) []netip.Addr {
 }
 
 func (tm *TargetMatcher) contains(ip netip.Addr) bool {
-	return slices.Contains(tm.ips, ip) ||
+	return tm.all || slices.Contains(tm.ips, ip) ||
 		slices.ContainsFunc(tm.subnets, func(p netip.Prefix) bool { return p.Contains(ip) })
 }
 

@@ -7,16 +7,18 @@ import (
 	"sync"
 )
 
-// ipRow has the numbers of one IP. For connections, counts is indexed like
+// tableRow has the numbers of one IP, or of what name says. For connections, counts is indexed like
 // flowStore.states and may be shorter.
-type ipRow struct {
+type tableRow struct {
 	ip     netip.Addr
+	name   string // instead of the IP, for other tables
+	pid    int
 	total  int64
 	counts []int64
 }
 
 type trackedFlow struct {
-	rows  []*ipRow
+	rows  []*tableRow
 	state int
 }
 
@@ -37,14 +39,14 @@ func (f *flowInfo) key() flowKey {
 type flowStore struct {
 	mu     sync.Mutex
 	flows  map[flowKey]trackedFlow
-	rows   map[netip.Addr]*ipRow
+	rows   map[netip.Addr]*tableRow
 	states []string
 }
 
 func newFlowStore() *flowStore {
 	return &flowStore{
 		flows: make(map[flowKey]trackedFlow),
-		rows:  make(map[netip.Addr]*ipRow),
+		rows:  make(map[netip.Addr]*tableRow),
 	}
 }
 
@@ -58,11 +60,11 @@ func (s *flowStore) set(key flowKey, ips []netip.Addr, state string) {
 		index = len(s.states)
 		s.states = append(s.states, state)
 	}
-	flow := trackedFlow{rows: make([]*ipRow, len(ips)), state: index}
+	flow := trackedFlow{rows: make([]*tableRow, len(ips)), state: index}
 	for i, ip := range ips {
 		row := s.rows[ip]
 		if row == nil {
-			row = &ipRow{ip: ip}
+			row = &tableRow{ip: ip}
 			s.rows[ip] = row
 		}
 		if len(row.counts) <= index {
@@ -105,18 +107,18 @@ func (s *flowStore) replace(other *flowStore) {
 
 // snapshot returns a copy of the counts in no particular order, and the names
 // of the states that index them.
-func (s *flowStore) snapshot() ([]ipRow, []string) {
+func (s *flowStore) snapshot() ([]tableRow, []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	width := len(s.states)
-	rows := make([]ipRow, 0, len(s.rows))
+	rows := make([]tableRow, 0, len(s.rows))
 	counts := make([]int64, len(s.rows)*width)
 	for _, row := range s.rows {
 		c := counts[:width:width]
 		counts = counts[width:]
 		copy(c, row.counts)
-		rows = append(rows, ipRow{ip: row.ip, total: row.total, counts: c})
+		rows = append(rows, tableRow{ip: row.ip, total: row.total, counts: c})
 	}
 	return rows, slices.Clone(s.states)
 }

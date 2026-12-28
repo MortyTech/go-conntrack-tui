@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -12,28 +10,6 @@ import (
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 )
-
-const (
-	connectionTitle = " Real-Time Network Conntrack Monitor "
-	trafficTitle    = " Real-Time Network Traffic Monitor "
-)
-
-// options are what the user chose with the keyboard.
-type options struct {
-	filter  string
-	traffic bool // show traffic instead of connections
-
-	// Each view keeps its own sorting.
-	connectionSorting, trafficSorting sorting
-}
-
-// sorting returns the sorting of the view that is shown.
-func (o *options) sorting() *sorting {
-	if o.traffic {
-		return &o.trafficSorting
-	}
-	return &o.connectionSorting
-}
 
 type ui struct {
 	app    *tview.Application
@@ -48,20 +24,17 @@ type ui struct {
 	options options
 
 	// What the table shows; used only while drawing.
-	shown   options
-	view    *tableView
-	ipWidth int
+	shown      options
+	view       *tableView
+	labelWidth int
 }
 
-func newUI(mon *monitor) *ui {
+func newUI(mon *monitor, m mode) *ui {
 	u := &ui{
 		app:     tview.NewApplication(),
 		mon:     mon,
 		refresh: make(chan struct{}, 1),
-		options: options{
-			connectionSorting: sorting{column: totalColumn},
-			trafficSorting:    sorting{column: totalColumn},
-		},
+		options: newOptions(m),
 	}
 
 	u.table = tview.NewTable().
@@ -72,11 +45,11 @@ func newUI(mon *monitor) *ui {
 	u.table.SetSelectedStyle(tcell.StyleDefault.
 		Background(tcell.ColorDarkSlateGray).
 		Foreground(tcell.ColorWhite))
-	u.table.SetBorder(true).SetTitle(connectionTitle).SetTitleAlign(tview.AlignLeft)
+	u.table.SetBorder(true).SetTitleAlign(tview.AlignLeft)
 	u.table.SetInputCapture(u.tableKey)
 
 	u.input = tview.NewInputField().
-		SetLabel("Filter by IP or subnet: ").
+		SetLabel("Filter: ").
 		SetFieldBackgroundColor(tcell.ColorDarkSlateGray).
 		SetChangedFunc(func(text string) {
 			u.change(func(o *options) { o.filter = strings.TrimSpace(text) })
@@ -100,11 +73,24 @@ func (u *ui) tableKey(event *tcell.EventKey) *tcell.EventKey {
 	switch {
 	case event.Rune() == 'q' || event.Rune() == 'Q':
 		u.app.Stop()
+	case event.Rune() == '/' && u.currentOptions().detail.open:
+		// The filter is for the lists.
 	case event.Rune() == '/':
 		u.layout.ResizeItem(u.input, 1, 0)
 		u.app.SetFocus(u.input)
 	case event.Rune() == 't' || event.Rune() == 'T':
-		u.change(func(o *options) { o.traffic = !o.traffic })
+		u.change(func(o *options) {
+			o.mode.traffic, o.detail = !o.mode.traffic, detail{}
+		})
+	case event.Rune() == 'p' || event.Rune() == 'P':
+		u.input.SetText("") // a filter for IPs does not fit processes
+		u.change(func(o *options) {
+			o.mode.processes, o.detail = !o.mode.processes, detail{}
+		})
+	case event.Key() == tcell.KeyEnter:
+		u.openDetail()
+	case event.Key() == tcell.KeyEscape && u.currentOptions().detail.open:
+		u.change(func(o *options) { o.detail = detail{} })
 	case event.Rune() == 'r' || event.Rune() == 'R':
 		u.change(func(o *options) { o.sorting().reversed = !o.sorting().reversed })
 	case event.Key() == tcell.KeyLeft || event.Rune() == 'h':
@@ -117,6 +103,16 @@ func (u *ui) tableKey(event *tcell.EventKey) *tcell.EventKey {
 		return event
 	}
 	return nil
+}
+
+// openDetail shows the connections of the selected IP or process.
+func (u *ui) openDetail() {
+	row, _ := u.table.GetSelection()
+	if u.view == nil || u.shown.detail.open || row < 1 || row > len(u.view.rows) {
+		return
+	}
+	r := &u.view.rows[row-1]
+	u.change(func(o *options) { o.detail = detail{open: true, ip: r.ip, pid: r.pid, name: r.label()} })
 }
 
 // moveSorting sorts by the column that is the given number of columns away.
@@ -156,56 +152,21 @@ func (u *ui) run() error {
 
 // update keeps the table up to date until ctx is done.
 func (u *ui) update(ctx context.Context) {
-	var meter *trafficMeter // open only while it is shown
+	src := &source{mon: u.mon}
+	defer src.close()
+	var last mode
 	for {
 		start := time.Now()
 		opts := u.currentOptions()
-		if meter != nil && !opts.traffic {
-			meter.close()
-			meter = nil
+		if opts.mode != last && src.opening(opts) {
+			u.app.QueueUpdateDraw(func() { u.table.SetTitle(" Starting to measure traffic... ") })
 		}
-
-		var rows []ipRow
-		var states []string
-		title, status := connectionTitle, ""
-		if opts.traffic {
-			var err error
-			title = trafficTitle
-			if meter == nil {
-				meter, err = openTrafficMeter()
-				status = "measuring"
-			}
-			if err == nil {
-				rows, err = meter.sample()
-			}
-			if err != nil {
-				status = fmt.Sprintf("error: %v", err)
-			}
-			rows = slices.DeleteFunc(rows, func(r ipRow) bool { return !u.mon.matcher.contains(r.ip) })
-		} else {
-			status = u.mon.status()
-			rows, states = u.mon.flows.snapshot()
-		}
-		title += fmt.Sprintf("(Sorted by %s) ", opts.sorting().column)
-		if status != "" {
-			title += "- " + tview.Escape(status) + " "
-		}
-		if opts.filter != "" {
-			all := len(rows)
-			rows = filterRows(rows, opts.filter)
-			title += fmt.Sprintf("- filter: %s (%d of %d IPs) ", tview.Escape(opts.filter), len(rows), all)
-		}
-
-		var view *tableView
-		if opts.traffic {
-			view = newTrafficView(rows, *opts.sorting())
-		} else {
-			view = newConnectionView(rows, states, *opts.sorting())
-		}
+		last = opts.mode
+		view, title, _ := src.load(opts)
 		u.app.QueueUpdateDraw(func() { u.show(view, title, opts) })
 
-		// Refresh every second, or less often when there are so many IPs that
-		// preparing the view takes long.
+		// Refresh every second, or less often when preparing the view takes
+		// long, for example because there are very many IPs.
 		select {
 		case <-ctx.Done():
 			return
@@ -219,13 +180,13 @@ func (u *ui) show(view *tableView, title string, opts options) {
 	if opts != u.currentOptions() {
 		return // a newer update is on its way
 	}
-	// The IP column only grows, so that the table does not move whenever a long
-	// address comes or goes.
-	if opts.traffic != u.shown.traffic {
-		u.ipWidth = 0
+	// The first column only grows, so that the table does not move whenever a
+	// long address comes or goes.
+	if opts.mode != u.shown.mode || opts.detail != u.shown.detail {
+		u.labelWidth = 0
 	}
-	u.ipWidth = max(u.ipWidth, view.ipWidth)
-	view.ipWidth = u.ipWidth
+	u.labelWidth = max(u.labelWidth, view.labelWidth)
+	view.labelWidth = u.labelWidth
 
 	u.view = view
 
@@ -244,15 +205,4 @@ func (u *ui) show(view *tableView, title string, opts options) {
 	_, _, width, _ := u.table.GetInnerRect()
 	firstRow, _ := u.table.GetOffset()
 	u.table.SetOffset(firstRow, view.scrollTo(view.sortedColumn(), width))
-}
-
-// filterRows keeps the rows whose IP is in the subnet that filter names, or
-// else contains filter as text. It reuses the memory of rows.
-func filterRows(rows []ipRow, filter string) []ipRow {
-	if prefix, err := netip.ParsePrefix(filter); err == nil {
-		return slices.DeleteFunc(rows, func(r ipRow) bool { return !prefix.Contains(r.ip) })
-	}
-	// While a subnet is being typed, its length is missing or incomplete.
-	text, _, _ := strings.Cut(strings.ToLower(filter), "/")
-	return slices.DeleteFunc(rows, func(r ipRow) bool { return !strings.Contains(r.ip.String(), text) })
 }
